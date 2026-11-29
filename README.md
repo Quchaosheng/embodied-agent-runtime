@@ -92,7 +92,7 @@ prove physical motion or stopping distance.
 
 On 2026-07-29, this Windows host completed the isolated WSL2 build and test
 flow in Ubuntu 24.04 with ROS 2 Jazzy for 11 packages. The checked-in test
-sources currently define **186 GoogleTest cases and 59 pytest cases** (the
+sources currently define **191 GoogleTest cases and 59 pytest cases** (the
 tree recorded on 2026-07-29 defined 119 and 18). These are functional
 test-case counts, not a pass-count or a `colcon test-result` record
 count. `scripts/count_test_cases.py` is the source of truth: it counts the
@@ -249,9 +249,11 @@ contention on small boards.
 ### Text Input
 
 `ai_task_adapter` maps controlled text patterns to allowlisted workflow goals.
-The existing C++ node is a rule-based offline adapter. The optional
-`ai_model_adapter_node.py` calls an OpenAI-compatible Chat Completions or
-Responses endpoint,
+The existing C++ node is a rule-based offline adapter and submits through
+`ExecuteWorkflow` like the model and perception adapters do, so the workflow
+allowlist, the ready precondition and the reused-`task_id` check apply to it
+too. The optional `ai_model_adapter_node.py` calls an OpenAI-compatible Chat
+Completions or Responses endpoint,
 strictly accepts only `workflow_id`, `target_id`, and `duration_ms`, then submits
 the validated result through `ExecuteWorkflow`. It is disabled by default and
 cannot emit a CAN frame or device command directly.
@@ -317,7 +319,7 @@ X5/UVC evidence is documented below.
 
 | Environment | Current status | Evidence |
 | --- | --- | --- |
-| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 186 GoogleTest cases plus 59 pytest cases defined in the checked-in test sources |
+| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 191 GoogleTest cases plus 59 pytest cases defined in the checked-in test sources |
 | Ubuntu 24.04 + Jazzy, x86_64 | CI verified | Build, tests, configuration checks, conditional `vcan0` E2E |
 | Generic ARM64 Linux | Profile and scripts prepared; board-specific execution not claimed | `generic-arm64` Jazzy/Ubuntu 24.04 configuration |
 | RK3568 | CPU-only ARM64 profile, native run pending | No vendor NPU/GPIO/camera claims |
