@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 namespace device_bridge
 {
@@ -28,7 +29,16 @@ public:
   // latched, so a caller can tell a real reset from a no-op.
   bool clear_latched_error();
   bool error_latched() const;
+  // Bus-off arrives from the controller, not from a command, so it is its own
+  // latch rather than another transport error: only re-opening the interface
+  // clears it.
+  void record_bus_off();
   diagnostic_msgs::msg::DiagnosticStatus snapshot(bool socket_ready) const;
+  // The link counters have no home in the phase machine, so they are passed in
+  // rather than duplicated in another member.
+  diagnostic_msgs::msg::DiagnosticStatus snapshot(
+    bool socket_ready, std::uint64_t unmatched_frames, std::uint64_t overflow_frames,
+    std::uint64_t reconnects) const;
 
 private:
   enum class DevicePhase
@@ -48,6 +58,7 @@ private:
   std::uint64_t ack_timeout_count_{0};
   std::uint64_t device_fault_count_{0};
   std::uint64_t stop_failure_count_{0};
+  std::uint64_t bus_off_count_{0};
   bool error_latched_{false};
 };
 
