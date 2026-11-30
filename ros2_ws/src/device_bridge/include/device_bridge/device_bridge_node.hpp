@@ -8,9 +8,11 @@
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "robot_task_interfaces/action/execute_device_command.hpp"
 #include "robot_task_interfaces/msg/device_state.hpp"
+#include "robot_task_interfaces/srv/reset_fault.hpp"
 #include "runtime_can/can_link.hpp"
 #include "runtime_can/protocol.hpp"
 #include "runtime_can/socket_can.hpp"
+#include "runtime_capabilities/manifest.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -42,9 +45,21 @@ public:
   : Node("device_bridge", options)
   {
     interface_name_ = declare_parameter<std::string>("interface_name", "vcan0");
+    // The bridge is the only participant that names the device on this bus, so
+    // a reset request can be checked against it instead of applied blindly.
+    device_id_ = declare_parameter<std::string>("device_id", "virtual_ecu_1");
+    const auto capabilities_path = declare_parameter<std::string>("capabilities_file", "");
+    if (!capabilities_path.empty()) {
+      capabilities_ = runtime_capabilities::Manifest::load(capabilities_path);
+    }
     const auto configured_max_timeout = declare_parameter<std::int64_t>(
       "max_ack_timeout_ms", 5000);
-    const auto configured_poll = declare_parameter<std::int64_t>("receive_poll_ms", 25);
+    // Cancel is only noticed at the top of a receive slice, so this is the
+    // bound on cancel-to-STOP latency for a bridge that is merely waiting for
+    // an ACK. A frame arrival still wakes the wait immediately; the slice only
+    // matters when nothing arrives. 1 ms measured p50 0.89 ms against 13.1 ms
+    // at 25 ms, at the cost of one extra wakeup per millisecond while waiting.
+    const auto configured_poll = declare_parameter<std::int64_t>("receive_poll_ms", 1);
     const auto configured_stop_timeout = declare_parameter<std::int64_t>(
       "stop_timeout_ms", 500);
     diagnostic_period_ms_ = declare_parameter<std::int64_t>("diagnostic_period_ms", 1000);
@@ -112,6 +127,15 @@ public:
         std::placeholders::_2),
       std::bind(&DeviceBridgeNode::handle_cancel, this, std::placeholders::_1),
       std::bind(&DeviceBridgeNode::handle_accepted, this, std::placeholders::_1));
+
+    // The declared way back from a latched error. Without it the only recovery
+    // was restarting the process, which is exactly what a device with a
+    // surviving replay cache makes expensive.
+    reset_fault_service_ = create_service<robot_task_interfaces::srv::ResetFault>(
+      "~/reset_fault",
+      std::bind(
+        &DeviceBridgeNode::handle_reset_fault, this, std::placeholders::_1,
+        std::placeholders::_2));
 
     RCLCPP_INFO(
       get_logger(),
@@ -194,6 +218,29 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
 
+    if (shutting_down_) {
+      // A goal accepted just before shutdown was requested must not reach the
+      // wire.
+      RCLCPP_WARN(
+        get_logger(), "Rejecting command_id=%u: bridge is shutting down", goal->command_id);
+      return rclcpp_action::GoalResponse::REJECT;
+    }
+    // The innermost layer is where a constraint that must hold for every
+    // command belongs: everything above can be bypassed by another DDS
+    // participant, and this node previously forwarded any opcode and any int32
+    // argument straight to the bus.
+    if (capabilities_.has_value()) {
+      const auto requested_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(ack_timeout).count();
+      if (!capabilities_->allows_command(goal->opcode, goal->argument, requested_ms)) {
+        RCLCPP_WARN(
+          get_logger(),
+          "Rejecting command_id=%u: opcode=%u argument=%d ack_timeout_ms=%ld is not in the "
+          "capability manifest", goal->command_id, goal->opcode, goal->argument, requested_ms);
+        return rclcpp_action::GoalResponse::REJECT;
+      }
+    }
+
     bool expected = false;
     // A single active wire transaction keeps response matching unambiguous;
     // concurrent goals could otherwise consume each other's command ACKs.
@@ -223,7 +270,19 @@ private:
     diagnostic_state_.begin_command(
       static_cast<std::uint16_t>(goal_handle->get_goal()->command_id));
     std::lock_guard<std::mutex> lock(workers_mutex_);
-    worker_ = std::thread([this, goal_handle]() {execute(goal_handle);});
+    // An exception escaping a std::thread terminates the process. What can
+    // still throw here is a terminal Action transition, the last step of every
+    // path, so the device-side sequence including STOP has already run.
+    worker_ = std::thread(
+      [this, goal_handle]() {
+        try {
+          execute(goal_handle);
+        } catch (const std::exception & error) {
+          RCLCPP_ERROR(get_logger(), "Device command worker failed: %s", error.what());
+        } catch (...) {
+          RCLCPP_ERROR(get_logger(), "Device command worker failed: unknown exception");
+        }
+      });
   }
 
   void join_completed_worker()
@@ -668,7 +727,57 @@ private:
     feedback->state = state;
     feedback->retry_count = retry_count;
     feedback->completion = completion;
-    goal_handle->publish_feedback(feedback);
+    // Feedback is advisory and sits between a STOP and the wait for its ACK:
+    // a failed publish must not abandon that wait.
+    try {
+      goal_handle->publish_feedback(feedback);
+    } catch (const std::exception & error) {
+      RCLCPP_WARN(get_logger(), "Failed to publish feedback: %s", error.what());
+    } catch (...) {
+      RCLCPP_WARN(get_logger(), "Failed to publish feedback: unknown exception");
+    }
+  }
+
+  void handle_reset_fault(
+    const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Request> request,
+    const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Response> response)
+  {
+    // Resetting mid-command would report ready while a STOP is still in flight
+    // or a command is still on the wire. Refuse instead of racing it.
+    if (shutting_down_ || active_goal_.load()) {
+      response->accepted = false;
+      response->message = "bridge is busy; reset when idle";
+      RCLCPP_WARN(get_logger(), "ResetFault refused: a command is still in flight");
+      return;
+    }
+    if (!request->device_id.empty() && request->device_id != device_id_) {
+      response->accepted = false;
+      response->message = "device_id does not match this bridge: " + device_id_;
+      RCLCPP_WARN(
+        get_logger(), "ResetFault refused: device_id=%s expected=%s",
+        request->device_id.c_str(), device_id_.c_str());
+      return;
+    }
+    // clear_latched_fault=false is a probe: it reports whether an error is
+    // latched without clearing it, which a supervising caller needs before it
+    // decides to reset.
+    const bool was_latched = diagnostic_state_.error_latched();
+    if (!request->clear_latched_fault) {
+      response->accepted = false;
+      response->message = was_latched ?
+        "a fault is latched; set clear_latched_fault to clear it" :
+        "no fault is latched";
+      RCLCPP_INFO(
+        get_logger(), "ResetFault probe: latched=%s", was_latched ? "true" : "false");
+      return;
+    }
+
+    const bool cleared = diagnostic_state_.clear_latched_error();
+    publish_diagnostics();
+    response->accepted = true;
+    response->message = cleared ? "latched fault cleared" : "no fault was latched";
+    RCLCPP_INFO(
+      get_logger(), "ResetFault: %s", cleared ? "cleared a latched fault" : "nothing latched");
   }
 
   void publish_diagnostics()
@@ -723,9 +832,12 @@ private:
   }
 
   std::string interface_name_;
+  // The device this bridge names on the bus, checked by ResetFault.
+  std::string device_id_;
+  std::optional<runtime_capabilities::Manifest> capabilities_;
   std::int64_t max_ack_timeout_ms_{5000};
   std::int64_t diagnostic_period_ms_{1000};
-  std::chrono::milliseconds receive_poll_ms_{25};
+  std::chrono::milliseconds receive_poll_ms_{1};
   std::chrono::milliseconds stop_timeout_ms_{500};
   std::chrono::milliseconds completion_timeout_{30000};
   bool completion_states_enabled_{false};
@@ -741,6 +853,7 @@ private:
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp_action::Server<ExecuteDeviceCommand>::SharedPtr action_server_;
+  rclcpp::Service<robot_task_interfaces::srv::ResetFault>::SharedPtr reset_fault_service_;
   std::mutex workers_mutex_;
   std::thread worker_;
 };

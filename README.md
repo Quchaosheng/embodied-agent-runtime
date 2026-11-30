@@ -61,6 +61,8 @@ protocol response rather than proof of physical actuator motion.
 | `runtime_gateway` | Loopback gRPC API, request identity, duplicate suppression, and `ExecuteWorkflow` Action bridge |
 | `ai_task_adapter` | Rule-based text adapter plus an optional, default-disabled OpenAI-compatible model adapter |
 | `perception_task_adapter` | Optional ArUco image or USB-camera workflow trigger |
+| `runtime_bringup` | One launch description for the whole stack, with the shared database and stage-log paths |
+| `runtime_capabilities` | One manifest of the workflows, targets and device commands the runtime may use |
 
 ### Action Layers and Task Events
 
@@ -92,7 +94,7 @@ prove physical motion or stopping distance.
 
 On 2026-07-29, this Windows host completed the isolated WSL2 build and test
 flow in Ubuntu 24.04 with ROS 2 Jazzy for 11 packages. The checked-in test
-sources currently define **238 GoogleTest cases and 61 pytest cases** (the
+sources currently define **257 GoogleTest cases and 69 pytest cases** (the
 tree recorded on 2026-07-29 defined 119 and 18). These are functional
 test-case counts, not a pass-count or a `colcon test-result` record
 count. `scripts/count_test_cases.py` is the source of truth: it counts the
@@ -322,7 +324,7 @@ X5/UVC evidence is documented below.
 
 | Environment | Current status | Evidence |
 | --- | --- | --- |
-| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 238 GoogleTest cases plus 61 pytest cases defined in the checked-in test sources |
+| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 257 GoogleTest cases plus 69 pytest cases defined in the checked-in test sources |
 | Ubuntu 24.04 + Jazzy, x86_64 | CI verified | Build, tests, configuration checks, conditional `vcan0` E2E |
 | Generic ARM64 Linux | Profile and scripts prepared; board-specific execution not claimed | `generic-arm64` Jazzy/Ubuntu 24.04 configuration |
 | RK3568 | CPU-only ARM64 profile, native run pending | No vendor NPU/GPIO/camera claims |

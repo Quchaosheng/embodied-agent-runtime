@@ -79,6 +79,10 @@ public:
   Store(const Store &) = delete;
   Store & operator=(const Store &) = delete;
 
+  // The file this store was opened on, so a read-only Reader can be pointed at
+  // the same one instead of trusting a second copy of the path.
+  const std::string & path() const {return path_;}
+
   bool insert(const TaskRecord & record);
   std::optional<TaskRecord> get(const std::string & task_id) const;
   RuntimeStats stats() const;
@@ -87,6 +91,31 @@ public:
   // older_than_ns go, but never below keep_at_least rows. The table had no
   // retention at all, so the sorted percentile scan grew without bound.
   std::size_t prune_task_runs(std::int64_t older_than_ns, std::size_t keep_at_least);
+
+  // Opens a second read-only connection to the same file, for queries whose
+  // cost grows with the table. WAL lets a reader run while the writer commits,
+  // so a large statistics query stops holding the lock admission needs.
+  // Throws when the path cannot be opened: stats over a silent empty database
+  // would be worse than a failed call.
+  class Reader
+  {
+public:
+    explicit Reader(const std::string & path);
+    ~Reader();
+
+    Reader(const Reader &) = delete;
+    Reader & operator=(const Reader &) = delete;
+
+    RuntimeStats stats() const;
+    // Whether a terminal record for this task_id exists. Read-only: it answers
+    // "has this identity already been used", which is what an entry point needs
+    // before accepting a second task under the same id.
+    bool has_task(const std::string & task_id) const;
+
+private:
+    sqlite3 * db_{};
+    mutable std::mutex mutex_;
+  };
 
   // Idempotency rows survive restart. ADMITTED is written before dispatch so a
   // crash mid-dispatch is recoverable as uncertain instead of a silent re-run.
@@ -105,6 +134,7 @@ public:
 private:
   std::optional<TaskRecord> get_unlocked(const std::string & task_id) const;
 
+  std::string path_;
   sqlite3 * db_{};
   mutable std::mutex mutex_;
 };

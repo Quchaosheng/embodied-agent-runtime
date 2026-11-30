@@ -158,9 +158,67 @@ std::uint64_t max_where(sqlite3 * db, const bool succeeded_only)
          static_cast<std::uint64_t>(sqlite3_column_int64(statement.get(), 0));
 }
 
+// Shared by both connections: the statistics are a property of the file, so the
+// writer and the read-only reader must not answer it differently. Successful and
+// failed runs are separate populations: a slow SAFE_STOP must not move the
+// percentiles that describe completions.
+RuntimeStats stats_on(sqlite3 * db)
+{
+  RuntimeStats result{};
+  Statement summary(db, "SELECT COUNT(*) FROM task_runs");
+  if (sqlite3_step(summary.get()) != SQLITE_ROW) {
+    throw std::runtime_error(sqlite3_errmsg(db));
+  }
+  const auto count = static_cast<std::uint64_t>(sqlite3_column_int64(summary.get(), 0));
+  if (count == 0) {
+    return result;
+  }
+
+  result.has_data = true;
+  result.sample_count = count;
+  Statement outcomes(db, "SELECT outcome,COUNT(*) FROM task_runs GROUP BY outcome");
+  while (true) {
+    const auto step = sqlite3_step(outcomes.get());
+    if (step == SQLITE_DONE) {
+      break;
+    }
+    if (step != SQLITE_ROW) {
+      throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    const auto outcome = sqlite3_column_int(outcomes.get(), 0);
+    const auto tally = static_cast<std::uint64_t>(sqlite3_column_int64(outcomes.get(), 1));
+    if (outcome >= 0 && outcome < static_cast<int>(result.outcome_counts.size())) {
+      result.outcome_counts[static_cast<std::size_t>(outcome)] += tally;
+    } else if (outcome == kRejectedOutcome) {
+      result.rejected_count += tally;
+    }
+  }
+
+  const auto succeeded = count_where(db, true);
+  if (succeeded > 0) {
+    result.p50_ms = duration_at_offset(db, nearest_rank_offset(succeeded, 50), true);
+    result.p95_ms = duration_at_offset(db, nearest_rank_offset(succeeded, 95), true);
+    result.p99_ms = duration_at_offset(db, nearest_rank_offset(succeeded, 99), true);
+    result.max_ms = max_where(db, true);
+  }
+
+  const auto failed = count_where(db, false);
+  result.failure_count = failed;
+  if (failed > 0) {
+    result.has_failure_data = true;
+    result.failure_p50_ms = duration_at_offset(db, nearest_rank_offset(failed, 50), false);
+    result.failure_p95_ms = duration_at_offset(db, nearest_rank_offset(failed, 95), false);
+    result.failure_p99_ms = duration_at_offset(db, nearest_rank_offset(failed, 99), false);
+    result.failure_max_ms = max_where(db, false);
+  }
+  return result;
+}
+}
+
 }  // namespace
 
 Store::Store(const std::string & path)
+: path_(path)
 {
   const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
   if (sqlite3_open_v2(path.c_str(), &db_, flags, nullptr) != SQLITE_OK) {
@@ -411,54 +469,60 @@ std::size_t Store::count_idempotency(const std::int64_t not_older_than_ns) const
 RuntimeStats Store::stats() const
 {
   const std::lock_guard<std::mutex> lock(mutex_);
-  RuntimeStats result{};
-  Statement summary(db_, "SELECT COUNT(*),MAX(duration_ms) FROM task_runs");
-  if (sqlite3_step(summary.get()) != SQLITE_ROW) {
+  return stats_on(db_);
+}
+
+Store::Reader::Reader(const std::string & path)
+{
+  // Read-only, and no CREATE: a mistyped path must fail rather than leave an
+  // empty database that answers every query with "no data".
+  const int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX;
+  if (sqlite3_open_v2(path.c_str(), &db_, flags, nullptr) != SQLITE_OK) {
+    const std::string message = db_ ==
+      nullptr ? "failed to open SQLite database read-only" : sqlite3_errmsg(db_);
+    sqlite3_close(db_);
+    db_ = nullptr;
+    throw std::runtime_error(message);
+  }
+  try {
+    execute(db_, "PRAGMA busy_timeout=1000");
+    // Not a durability change: the writer already set WAL, and WAL is a
+    // persistent property of the file. Re-reading it here only confirms the
+    // reader can see the file it was pointed at.
+    if (enable_wal(db_) != "wal") {
+      throw std::runtime_error("SQLite database does not support WAL mode");
+    }
+  } catch (...) {
+    sqlite3_close(db_);
+    db_ = nullptr;
+    throw;
+  }
+}
+
+Store::Reader::~Reader()
+{
+  sqlite3_close(db_);
+}
+
+RuntimeStats Store::Reader::stats() const
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return stats_on(db_);
+}
+
+bool Store::Reader::has_task(const std::string & task_id) const
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  Statement statement(db_, "SELECT 1 FROM task_runs WHERE task_id=?");
+  bind_text(db_, statement.get(), 1, task_id);
+  const int result = sqlite3_step(statement.get());
+  if (result == SQLITE_ROW) {
+    return true;
+  }
+  if (result != SQLITE_DONE) {
     throw std::runtime_error(sqlite3_errmsg(db_));
   }
-  const auto count = static_cast<std::uint64_t>(sqlite3_column_int64(summary.get(), 0));
-  if (count == 0) {
-    return result;
-  }
-
-  result.has_data = true;
-  result.sample_count = count;
-  Statement outcomes(db_, "SELECT outcome,COUNT(*) FROM task_runs GROUP BY outcome");
-  while (true) {
-    const auto step = sqlite3_step(outcomes.get());
-    if (step == SQLITE_DONE) {
-      break;
-    }
-    if (step != SQLITE_ROW) {
-      throw std::runtime_error(sqlite3_errmsg(db_));
-    }
-    const auto outcome = sqlite3_column_int(outcomes.get(), 0);
-    const auto tally =
-      static_cast<std::uint64_t>(sqlite3_column_int64(outcomes.get(), 1));
-    if (outcome >= 0 && outcome < static_cast<int>(result.outcome_counts.size())) {
-      result.outcome_counts[static_cast<std::size_t>(outcome)] += tally;
-    } else if (outcome == kRejectedOutcome) {
-      result.rejected_count += tally;
-    }
-  }
-  const auto succeeded = count_where(db_, true);
-  if (succeeded > 0) {
-    result.p50_ms = duration_at_offset(db_, nearest_rank_offset(succeeded, 50), true);
-    result.p95_ms = duration_at_offset(db_, nearest_rank_offset(succeeded, 95), true);
-    result.p99_ms = duration_at_offset(db_, nearest_rank_offset(succeeded, 99), true);
-    result.max_ms = max_where(db_, true);
-  }
-
-  const auto failed = count_where(db_, false);
-  result.failure_count = failed;
-  if (failed > 0) {
-    result.has_failure_data = true;
-    result.failure_p50_ms = duration_at_offset(db_, nearest_rank_offset(failed, 50), false);
-    result.failure_p95_ms = duration_at_offset(db_, nearest_rank_offset(failed, 95), false);
-    result.failure_p99_ms = duration_at_offset(db_, nearest_rank_offset(failed, 99), false);
-    result.failure_max_ms = max_where(db_, false);
-  }
-  return result;
+  return false;
 }
 
 std::size_t Store::prune_task_runs(

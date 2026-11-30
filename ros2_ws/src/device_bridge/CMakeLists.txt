@@ -12,6 +12,7 @@ find_package(diagnostic_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(robot_task_interfaces REQUIRED)
+find_package(runtime_capabilities REQUIRED)
 find_package(runtime_can REQUIRED)
 find_package(runtime_history REQUIRED)
 
@@ -47,6 +48,7 @@ target_include_directories(device_bridge_node_lib PUBLIC
 target_link_libraries(device_bridge_node_lib
   device_bridge_diagnostics
   device_bridge_policy
+  runtime_capabilities::runtime_capabilities_manifest
   robot_task_interfaces::robot_task_interfaces_error_code
   runtime_can::runtime_can
   runtime_history::runtime_history_stage_events)

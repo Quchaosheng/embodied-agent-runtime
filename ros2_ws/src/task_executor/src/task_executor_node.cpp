@@ -8,6 +8,8 @@
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "robot_task_interfaces/action/execute_device_command.hpp"
 #include "robot_task_interfaces/action/execute_task.hpp"
+#include "robot_task_interfaces/srv/reset_fault.hpp"
+#include "runtime_capabilities/manifest.hpp"
 #include "robot_task_interfaces/error_code.hpp"
 
 #include <algorithm>
@@ -58,6 +60,11 @@ public:
       "targets", {"dock_a", "home"});
     const auto target_arguments = declare_parameter<std::vector<std::int64_t>>(
       "target_arguments", {42, 0});
+    // The manifest is the shared description of what may run. When configured
+    // it decides the target set and the opcode, so the executor cannot disagree
+    // with the gateway about either; the parameters remain the fallback for a
+    // deployment that has no manifest.
+    const auto capabilities_path = declare_parameter<std::string>("capabilities_file", "");
     const auto configured_opcode = declare_parameter<std::int64_t>("device_opcode", 1);
     const auto configured_ack_timeout = declare_parameter<std::int64_t>("ack_timeout_ms", 500);
     const auto configured_cancel_timeout = declare_parameter<std::int64_t>(
@@ -75,6 +82,9 @@ public:
     if (targets.size() != target_arguments.size() || targets.empty()) {
       throw std::invalid_argument("targets and target_arguments must be non-empty and aligned");
     }
+    // The parameters are still declared and validated above so a manifest-less
+    // deployment fails the same way it always did; when a manifest is present
+    // its target set replaces them below.
     if (configured_opcode < 0 || configured_opcode > 255) {
       throw std::invalid_argument("device_opcode must be in [0, 255]");
     }
@@ -90,17 +100,40 @@ public:
       throw std::invalid_argument("task_event_history_depth must be in [1, 1000]");
     }
 
-    for (std::size_t index = 0; index < targets.size(); ++index) {
-      if (target_arguments[index] < std::numeric_limits<std::int32_t>::min() ||
-        target_arguments[index] > std::numeric_limits<std::int32_t>::max())
-      {
-        throw std::invalid_argument("target argument exceeds int32 range");
+    if (!capabilities_path.empty()) {
+      capabilities_ = runtime_capabilities::Manifest::load(capabilities_path);
+      if (capabilities_->target_ids().empty() || capabilities_->commands().empty()) {
+        throw std::invalid_argument("capability manifest declares no targets or no commands");
       }
-      target_arguments_.emplace(
-        targets[index], static_cast<std::int32_t>(target_arguments[index]));
+      // One opcode per executor: the device protocol carries a single opcode per
+      // command, and a node that silently picked one of several would be a
+      // routing decision this layer does not make.
+      if (capabilities_->commands().size() != 1) {
+        throw std::invalid_argument(
+                "capability manifest declares " +
+                std::to_string(capabilities_->commands().size()) +
+                " device commands; the executor handles exactly one");
+      }
+      device_opcode_ = capabilities_->commands().front().opcode;
+      for (const auto & target_id : capabilities_->target_ids()) {
+        target_arguments_.emplace(target_id, *capabilities_->target_argument(target_id));
+      }
+      validator_ = std::make_unique<task_executor::TargetValidator>(
+        capabilities_->target_ids());
     }
 
-    device_opcode_ = static_cast<std::uint8_t>(configured_opcode);
+    if (!capabilities_.has_value()) {
+      for (std::size_t index = 0; index < targets.size(); ++index) {
+        if (target_arguments[index] < std::numeric_limits<std::int32_t>::min() ||
+          target_arguments[index] > std::numeric_limits<std::int32_t>::max())
+        {
+          throw std::invalid_argument("target argument exceeds int32 range");
+        }
+        target_arguments_.emplace(
+          targets[index], static_cast<std::int32_t>(target_arguments[index]));
+      }
+      device_opcode_ = static_cast<std::uint8_t>(configured_opcode);
+    }
     ack_timeout_ms_ = configured_ack_timeout;
     cancel_timeout_ms_ = configured_cancel_timeout;
     task_event_history_depth_ = static_cast<std::size_t>(configured_event_history_depth);
@@ -108,7 +141,9 @@ public:
     // handle_goal, so the paced feedback loop is a test aid, not validation.
     validation_delay_ms_ = static_cast<int>(
       std::clamp<std::int64_t>(configured_validation_delay, 0, 60000));
-    validator_ = std::make_unique<task_executor::TargetValidator>(targets);
+    if (!capabilities_.has_value()) {
+      validator_ = std::make_unique<task_executor::TargetValidator>(targets);
+    }
     device_client_ = rclcpp_action::create_client<ExecuteDeviceCommand>(
       this, "execute_device_command");
 
@@ -128,6 +163,15 @@ public:
         std::placeholders::_2),
       std::bind(&TaskExecutorNode::handle_cancel, this, std::placeholders::_1),
       std::bind(&TaskExecutorNode::handle_accepted, this, std::placeholders::_1));
+
+    // A latched failure takes the whole runtime out of ready until a restart.
+    // This is the declared way back; see the bridge's ~/reset_fault for the
+    // device-level latch.
+    reset_fault_service_ = create_service<robot_task_interfaces::srv::ResetFault>(
+      "~/reset_fault",
+      std::bind(
+        &TaskExecutorNode::handle_reset_fault, this, std::placeholders::_1,
+        std::placeholders::_2));
 
     RCLCPP_INFO(
       get_logger(),
@@ -886,6 +930,46 @@ private:
     }
   }
 
+  void handle_reset_fault(
+    const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Request> request,
+    const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Response> response)
+  {
+    // Same rule as the bridge: a reset while a task is running would clear the
+    // latch of the very failure being reported.
+    if (active_goal_.load() || workers_active_ != 0) {
+      response->accepted = false;
+      response->message = "executor is busy; reset when idle";
+      RCLCPP_WARN(get_logger(), "ResetFault refused: a task is still running");
+      return;
+    }
+    // The executor has no device of its own; a non-empty id here is a caller
+    // aiming at the wrong node.
+    if (!request->device_id.empty()) {
+      response->accepted = false;
+      response->message = "this service resets the task runtime, not a device";
+      RCLCPP_WARN(
+        get_logger(), "ResetFault refused: device_id=%s is not the executor's",
+        request->device_id.c_str());
+      return;
+    }
+    const bool was_latched = diagnostic_state_.failure_latched();
+    if (!request->clear_latched_fault) {
+      response->accepted = false;
+      response->message = was_latched ?
+        "a failure is latched; set clear_latched_fault to clear it" :
+        "no failure is latched";
+      RCLCPP_INFO(get_logger(), "ResetFault probe: latched=%s", was_latched ? "true" : "false");
+      return;
+    }
+
+    const bool cleared = diagnostic_state_.clear_latched_failure();
+    publish_diagnostics();
+    response->accepted = true;
+    response->message = cleared ? "latched failure cleared" : "no failure was latched";
+    RCLCPP_INFO(
+      get_logger(), "ResetFault: %s", cleared ? "cleared a latched failure" : "nothing latched");
+  }
+
   void publish_diagnostics()
   {
     try {
@@ -1127,6 +1211,7 @@ private:
   std::uint8_t device_opcode_{1};
   std::uint16_t next_command_id_{initial_command_id()};
   std::unique_ptr<task_executor::TargetValidator> validator_;
+  std::optional<runtime_capabilities::Manifest> capabilities_;
   std::unique_ptr<runtime_history::StageEventLog> stage_log_;
   std::unique_ptr<task_executor::TaskEventCapture> task_event_capture_;
   std::unordered_map<std::string, std::int32_t> target_arguments_;
@@ -1141,6 +1226,7 @@ private:
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp_action::Client<ExecuteDeviceCommand>::SharedPtr device_client_;
   rclcpp_action::Server<ExecuteTask>::SharedPtr action_server_;
+  rclcpp::Service<robot_task_interfaces::srv::ResetFault>::SharedPtr reset_fault_service_;
   std::mutex workers_mutex_;
   std::condition_variable workers_changed_;
   std::thread worker_;
