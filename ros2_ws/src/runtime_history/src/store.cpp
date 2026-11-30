@@ -213,7 +213,6 @@ RuntimeStats stats_on(sqlite3 * db)
   }
   return result;
 }
-}
 
 }  // namespace
 
