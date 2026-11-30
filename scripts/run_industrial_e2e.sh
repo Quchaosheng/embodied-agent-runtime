@@ -215,7 +215,12 @@ register_process() {
   while ((SECONDS < deadline)); do
     process_is_running "$pid" || fail "$label exited during startup; see $logfile"
     actual=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
-    [[ -n "$actual" ]] && break
+    # A readable /proc/$pid/exe is not enough: between fork and exec it still
+    # points at the launching shell, and the stdbuf wrapper that follows is a
+    # second exec. Reading it once raced the exec chain and produced
+    # "PID ... is not the direct executable" on a loaded runner, so wait for
+    # the node itself instead of for the first non-empty answer.
+    [[ "$actual" == "$expected" ]] && break
     sleep 0.05
   done
   command_line=$(tr '\0' ' ' < "/proc/$pid/cmdline")
