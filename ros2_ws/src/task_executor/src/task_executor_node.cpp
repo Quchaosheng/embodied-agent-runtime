@@ -308,6 +308,34 @@ private:
     }
   }
 
+  // The cancel callback runs on the executor thread before rclcpp_action
+  // publishes the goal as CANCELING, so a worker woken from there can still see
+  // is_canceling() == false. It then falls back to the timed wake and does not
+  // notice the cancel again until the drain bound - measured as a 2000 ms
+  // cancel-dispatch delay under --gtest_repeat. Recording the request on the
+  // child as well makes the wait loop treat the dispatch as pending and retry on
+  // kCancelRetryInterval until the action layer publishes the state.
+  void note_cancel_requested()
+  {
+    std::shared_ptr<ChildExecutionState> child;
+    {
+      const std::lock_guard<std::mutex> lock(wake_mutex_);
+      child = active_child_.lock();
+    }
+    if (!child) {
+      return;
+    }
+    {
+      const std::lock_guard<std::mutex> lock(child->mutex);
+      if (!child->cancel_requested) {
+        child->cancel_requested = true;
+        child->cancel_requested_at = std::chrono::steady_clock::now();
+      }
+      child->woken = true;
+    }
+    child->changed.notify_all();
+  }
+
   static bool duration_is_valid(const builtin_interfaces::msg::Duration & duration)
   {
     return duration.sec >= 0 && duration.nanosec < 1000000000U &&
@@ -383,8 +411,10 @@ private:
     emit_stage(goal_handle->get_goal(), "cancel_requested");
     // rclcpp_action exposes no notification for a cancel request, so this
     // callback is the notification: it runs on the executor thread the moment
-    // the request arrives, which lets the worker stop polling for it.
-    wake_worker();
+    // the request arrives, which lets the worker stop polling for it. The
+    // request is recorded on the child too, because the goal's CANCELING status
+    // is published after this callback returns.
+    note_cancel_requested();
     return rclcpp_action::CancelResponse::ACCEPT;
   }
 
@@ -587,24 +617,27 @@ private:
     // is bounded by the deadline rather than by a fixed cadence.
     while (true) {
       bool goal_response_received = false;
+      bool cancel_requested = false;
       {
         std::unique_lock<std::mutex> lock(child->mutex);
         child->changed.wait_until(lock, deadline, [&]() {
             return child->woken || child->goal_response_received || child->terminal;
         });
         goal_response_received = child->goal_response_received;
+        cancel_requested = child->cancel_requested;
         // Consume the wake so the loop only spins when a condition below
         // actually holds, not forever on a stale notification.
         child->woken = false;
       }
-      if (goal_response_received) {
-        break;
-      }
       if (!running_ || !rclcpp::ok()) {
         stop_cause = StopCause::kShutdown;
         break;
-      } else if (goal_handle->is_canceling()) {
+      } else if (cancel_requested || goal_handle->is_canceling()) {
+        // Checked before the goal response: a cancel recorded while the response
+        // is still in flight must not be lost when the response breaks the loop.
         stop_cause = StopCause::kUserCancel;
+        break;
+      } else if (goal_response_received) {
         break;
       } else if (stop_cause == StopCause::kNone &&
         std::chrono::steady_clock::now() >= deadline)
@@ -683,13 +716,16 @@ private:
     while (true) {
       const auto current_time = std::chrono::steady_clock::now();
       bool cancel_retry_pending = false;
+      bool cancel_requested = false;
       {
         std::unique_lock<std::mutex> lock(child->mutex);
-        cancel_retry_pending = child->cancel_requested && !child->cancel_dispatched;
+        cancel_requested = child->cancel_requested;
+        cancel_retry_pending = cancel_requested && !child->cancel_dispatched;
         auto wake_at = std::min(deadline, current_time + cancel_drain);
         if (cancel_retry_pending) {
-          // A dispatch that threw is retried, not abandoned: bound the wait by
-          // the retry interval so the retry is not delayed to the drain bound.
+          // A dispatch that threw, or one whose request is recorded but not yet
+          // dispatched, is retried rather than abandoned: bound the wait by the
+          // retry interval so the retry is not delayed to the drain bound.
           wake_at = std::min(wake_at, current_time + kCancelRetryInterval);
         }
         if (child->changed.wait_until(
@@ -722,7 +758,9 @@ private:
         stop_cause = StopCause::kShutdown;
         publish_feedback(goal_handle, ExecuteTask::Feedback::RECOVERING, 0.6F);
         cancel_child_once(child);
-      } else if (stop_cause == StopCause::kNone && goal_handle->is_canceling()) {
+      } else if (stop_cause == StopCause::kNone &&
+        (cancel_requested || goal_handle->is_canceling()))
+      {
         stop_cause = StopCause::kUserCancel;
         publish_feedback(goal_handle, ExecuteTask::Feedback::RECOVERING, 0.6F);
         cancel_child_once(child);
@@ -730,6 +768,16 @@ private:
         stop_cause = StopCause::kDeadline;
         publish_feedback(goal_handle, ExecuteTask::Feedback::RECOVERING, 0.6F);
         cancel_child_once(child);
+      }
+    }
+    // The child can reach its terminal in the same wake in which a cancel was
+    // dispatched from the goal-response callback, so the loop above can break on
+    // "terminal" before it sets a stop cause. A recorded request is still the
+    // reason this goal must not report success.
+    if (stop_cause == StopCause::kNone) {
+      const std::lock_guard<std::mutex> lock(child->mutex);
+      if (child->cancel_requested) {
+        stop_cause = StopCause::kUserCancel;
       }
     }
     record_cancel_timeout(child, std::chrono::steady_clock::now());
