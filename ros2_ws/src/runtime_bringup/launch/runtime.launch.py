@@ -197,8 +197,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'device_mode',
             default_value='normal',
-            description='Mode of the software ECU: normal, fault, delay_ack, drop_ack, '
-                        'drop_stop_ack, duplicate or completion.',
+            # The accepted values are virtual_can_device's own list
+            # (device_modes.hpp); the node generates its parameter help from it.
+            # Restating it here is how this help came to advertise `duplicate`,
+            # a mode the node rejects, and to omit three it accepts.
+            description='Mode of the software ECU; the virtual_can_device node '
+                        'declares the accepted values.',
         ),
         DeclareLaunchArgument(
             'use_virtual_device',

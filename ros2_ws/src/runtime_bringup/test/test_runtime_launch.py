@@ -160,6 +160,19 @@ class RuntimeLaunchTest(unittest.TestCase):
         # ExecuteLocal keeps it as a mangled attribute; there is no accessor.
         self.assertFalse(any(node._ExecuteLocal__respawn for node in self.nodes))
 
+    def test_device_mode_help_does_not_restate_the_mode_list(self):
+        # The list belongs to the node (device_modes.hpp). The copy in this help
+        # drifted: it advertised `duplicate`, which the node rejects, and omitted
+        # three modes it accepts. Enumerating the modes here is the bug.
+        argument = next(
+            entity
+            for entity in self.module.generate_launch_description().entities
+            if isinstance(entity, DeclareLaunchArgument) and entity.name == 'device_mode'
+        )
+        for mode in ('normal', 'fault', 'delay_ack', 'duplicate'):
+            self.assertNotIn(mode, argument.description)
+        self.assertIn('virtual_can_device', argument.description)
+
 
 if __name__ == '__main__':
     unittest.main()
