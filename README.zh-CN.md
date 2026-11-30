@@ -53,6 +53,7 @@ flowchart LR
 | `ai_task_adapter` | 确定性规则规划器和可选 OpenAI 兼容模型适配器 |
 | `perception_task_adapter` | 可选 ArUco 图像或 USB 相机触发器 |
 | `runtime_bringup` | 整个运行时的 launch 描述，统一数据库路径和 stage 日志路径 |
+| `runtime_capabilities` | 运行时允许使用的工作流、目标和设备命令，一份清单 |
 
 ### Action 分层与 TaskEvent
 
@@ -77,7 +78,7 @@ flowchart LR
 ## 已验证的软件证据
 
 2026-07-29，本机在 Ubuntu 24.04 / ROS 2 Jazzy 中完成 WSL2 隔离构建和测试，覆盖
-11 个包。仓库中已提交的测试源码当前定义了 **197 个 GoogleTest 用例和 66 个 pytest
+11 个包。仓库中已提交的测试源码当前定义了 **203 个 GoogleTest 用例和 67 个 pytest
 用例**（2026-07-29 当次记录的代码树为 119 和 18）；这是行为测试用例数，不是通过数，
 也不是 `colcon test-result` 的记录数。`scripts/count_test_cases.py` 是唯一来源：
 它统计声明数量，`--check` 在本段与代码树不一致时失败。
@@ -245,7 +246,7 @@ goal 前被拒绝。这不会取消已经接纳的 goal，也不提供 ROS 2/DDS
 
 | 环境 | 当前状态 | 证据 |
 | --- | --- | --- |
-| Windows + WSL2 x86_64 | 软件已验证 | Ubuntu 24.04/Jazzy 隔离构建；已提交测试源码定义 197 个 GoogleTest 用例和 66 个 pytest 用例 |
+| Windows + WSL2 x86_64 | 软件已验证 | Ubuntu 24.04/Jazzy 隔离构建；已提交测试源码定义 203 个 GoogleTest 用例和 67 个 pytest 用例 |
 | Ubuntu 24.04 + Jazzy x86_64 | CI 已验证 | 构建、测试、配置检查和条件式 `vcan0` E2E |
 | 通用 ARM64 Linux | 配置和脚本已准备，不声称板卡已验证 | `generic-arm64` Jazzy/Ubuntu 24.04 配置 |
 | RK3568 | CPU-only ARM64 配置，等待原生运行 | 不声明厂商 NPU/GPIO/相机能力 |
