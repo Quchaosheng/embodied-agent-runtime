@@ -735,7 +735,13 @@ assert all(grpc[field] == sqlite[field] for field in shared), (grpc, sqlite)
 assert grpc["has_data"] is True and grpc["sample_count"] == 6, grpc
 assert grpc["outcome_counts"] == [2, 1, 2, 1], grpc
 assert grpc["has_failure_data"] is True and grpc["failure_count"] == 4, grpc
-assert grpc["p50_ms"] > 0 and grpc["failure_p50_ms"] > 0, grpc
+# The two completions can legitimately round to 0 ms, so the success population
+# is not asserted to have a positive percentile; the failure population always
+# contains bounded STOP/ACK timeouts. What must hold is that the two populations
+# are reported separately (the failure tail is far above the success tail)
+# and that both connections agree, which the loop above checks.
+assert grpc["failure_p50_ms"] > 0, grpc
+assert grpc["failure_p95_ms"] > grpc["p95_ms"], grpc
 PY
 printf 'stats\tPASS\t6 samples [2,1,2,1] percentiles agree\n' >> "$EVIDENCE/summary.tsv"
 
