@@ -21,7 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ros-tooling/setup-ros@0.7.19
+      # The APT source is pinned before setup-ros so the action does not look a
+      # version up at all; 0.7.19 resolved it through the GitHub REST API and
+      # turned a rate-limited (non-JSON) response into an empty version and a
+      # 404 on the .deb. 0.7.22 replaced that REST call with a redirect too.
+      - name: Install the pinned ROS APT source
+        run: bash scripts/install_ros_apt_source.sh 1.3.0
+
+      - uses: ros-tooling/setup-ros@0.7.22
         with:
           required-ros-distributions: jazzy
 
@@ -131,7 +138,14 @@ jobs:
       - name: Check the stated test-case count matches the tree
         run: python3 scripts/count_test_cases.py --check
 
-      - uses: ros-tooling/setup-ros@0.7.19
+      # The APT source is pinned before setup-ros so the action does not look a
+      # version up at all; 0.7.19 resolved it through the GitHub REST API and
+      # turned a rate-limited (non-JSON) response into an empty version and a
+      # 404 on the .deb. 0.7.22 replaced that REST call with a redirect too.
+      - name: Install the pinned ROS APT source
+        run: bash scripts/install_ros_apt_source.sh 1.3.0
+
+      - uses: ros-tooling/setup-ros@0.7.22
         with:
           required-ros-distributions: jazzy
 
