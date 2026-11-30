@@ -46,8 +46,8 @@ jobs:
           colcon build \
             --packages-select \
               robot_task_interfaces runtime_can virtual_can_device device_bridge \
-              task_executor runtime_monitor runtime_history task_orchestrator \
-              runtime_gateway ai_task_adapter perception_task_adapter \
+              task_executor runtime_monitor runtime_history runtime_capabilities \
+              task_orchestrator runtime_gateway ai_task_adapter perception_task_adapter \
             --cmake-args -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo \
               -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizer }} -fno-omit-frame-pointer" \
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=${{ matrix.sanitizer }}" \
