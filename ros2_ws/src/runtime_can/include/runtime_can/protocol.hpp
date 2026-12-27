@@ -20,8 +20,11 @@ namespace runtime_can
 //
 // The whole id must fit the 11-bit standard-frame mask (0x7FF): SocketCan ANDs
 // every id with CAN_SFF_MASK, so a session above bit 10 was silently truncated to
-// the frame kind alone and the device never saw the command. v1 used 0x100-0x102,
-// which is kind 0x10-0x12 in this layout, so the two never collide.
+// the frame kind alone and the device never saw the command. Session 1 reproduces
+// v1's 0x100-0x102 ids and its payload byte is also 1 (v1's version), so a
+// session-1 v2 command is wire-identical to a v1 one. Mixed populations are
+// therefore not rejected by a version check: v1 frames that use another session
+// id fail as kWrongFrameId, and session-1 frames decode as valid commands.
 constexpr std::uint32_t kSessionShift = 8;
 constexpr std::uint8_t kMaxSession = 7;
 constexpr std::uint32_t kFrameKindShift = 4;
