@@ -59,8 +59,8 @@ protocol response rather than proof of physical actuator motion.
 | `runtime_history` | SQLite task persistence, lookup, and percentile statistics |
 | `task_orchestrator` | Fixed BehaviorTree.CPP workflows and bounded `ExecuteTask` child cancellation |
 | `runtime_gateway` | Loopback gRPC API, request identity, duplicate suppression, and `ExecuteWorkflow` Action bridge |
-| `ai_task_adapter` | Rule-based text adapter plus an optional, default-disabled OpenAI-compatible model adapter |
-| `perception_task_adapter` | Optional ArUco image or USB-camera workflow trigger |
+| `ai_task_adapter` | Rule-based text adapter plus an optional, default-disabled OpenAI-compatible model adapter, state-model plan validation with bounded re-planning, a resident instruction service with sessions, and an in-tree gold set |
+| `perception_task_adapter` | Optional ArUco image, USB-camera or ROS `sensor_msgs/Image` trigger with calibrated marker pose, reachability gating, stale-frame refusal, and a gold-set-scored CI job |
 | `runtime_bringup` | One launch description for the whole stack, with the shared database and stage-log paths |
 | `runtime_capabilities` | One manifest of the workflows, targets and device commands the runtime may use |
 
@@ -94,7 +94,7 @@ prove physical motion or stopping distance.
 
 On 2026-07-29, this Windows host completed the isolated WSL2 build and test
 flow in Ubuntu 24.04 with ROS 2 Jazzy for 11 packages. The checked-in test
-sources currently define **268 GoogleTest cases and 70 pytest cases** (the
+sources currently define **283 GoogleTest cases and 134 pytest cases** (the
 tree recorded on 2026-07-29 defined 119 and 18). These are functional
 test-case counts, not a pass-count or a `colcon test-result` record
 count. `scripts/count_test_cases.py` is the source of truth: it counts the
@@ -258,10 +258,43 @@ contention on small boards.
 `ai_task_adapter` maps controlled text patterns to allowlisted workflow goals.
 The existing C++ node is a rule-based offline adapter. The optional
 `ai_model_adapter_node.py` calls an OpenAI-compatible Chat Completions or
-Responses endpoint,
-strictly accepts only `workflow_id`, `target_id`, and `duration_ms`, then submits
-the validated result through `ExecuteWorkflow`. It is disabled by default and
-cannot emit a CAN frame or device command directly.
+Responses endpoint and asks for one of three structured outcomes, generated
+from the shared capability manifest when `capabilities_file` is configured:
+a `plan` (one allowed `workflow_id`/`target_id`/`duration_ms`, or a bounded
+`steps` sequence), a `refuse(reason)`, or a `needs_clarification(question,
+options)`. Refusals and clarifications are first-class answers: they are
+recorded with the model's stated reason, have their own exit codes (7 and 8),
+and are not counted as plan failures in the metrics. Malformed or non-allowlisted
+output remains a rejection. Plans are replayed over a small state model before
+dispatch (`dry_run:=true` prints the validated plan and expected transitions
+without dispatching). After a failed dispatch or a typed validation refusal, a
+bounded number of re-plans (`max_replans`, default 1) is attempted with the
+previous result, the fault code and the observed `DeviceState` in the prompt.
+It is disabled by default and cannot emit a CAN frame or device command directly.
+
+The resident alternative is `ai_instruction_service_node.py`, which serves
+`submit_instruction` (`text`, `session_id` -> accepted, handle, outcome, exit
+code) and `reset_instruction_session`. Each session keeps a bounded history of
+completed turns that is passed to the model with the next instruction, and
+every model call, validation, result and failure is recorded with both session
+id and request id. `submit_instruction_client.py` is the thin CLI client for
+scripts; the one-shot `ai_model_adapter_node.py` entry point remains available.
+Model calls are still bounded to one instruction at a time and go through the
+same parser, validator and `ExecuteWorkflow` boundary.
+
+```bash
+ros2 run ai_task_adapter ai_instruction_service_node.py --ros-args \
+  --params-file "$(ros2 pkg prefix ai_task_adapter)/share/ai_task_adapter/config/ai_instruction_service.yaml" \
+  -p mode:=openai_compatible
+# from another shell; the resident node keeps the session context:
+ros2 run ai_task_adapter submit_instruction_client.py --session-id kitchen 'Go to dock_a.'
+ros2 run ai_task_adapter submit_instruction_client.py --session-id kitchen --reset
+```
+
+A plan that validates as a sequence with more than one step is still refused at
+dispatch: `ExecuteWorkflow` accepts one workflow per goal, so multi-step
+execution is tracked separately (#103). The validator and dry run cover the
+sequence bound and state replay already.
 
 For a keyed endpoint, set the key only in the environment and use the installed
 configuration. Keyed requests require HTTPS:
@@ -278,7 +311,7 @@ For a local Ollama-compatible `/v1/chat/completions` endpoint, set
 `model_endpoint` to `http://127.0.0.1:11434/v1/chat/completions`, select an
 installed local model, and set `api_key_env` to an empty string. The endpoint
 has a timeout, redirects are rejected, responses are capped at one MiB, and any
-request is limited to 4096 characters and 128 output tokens. Any extra field or
+request is limited to 4096 characters and 256 output tokens. Any extra field or
 non-allowlisted value fails closed before ROS Action submission. Goal responses
 and Action results also have bounded waits; a result timeout requests
 cancellation and exits as a failure.
@@ -293,7 +326,22 @@ or actuator motion.
 CI exercises the HTTP protocol and contract cases with local fake endpoints.
 The installed configuration keeps the model path in `disabled` mode by default;
 when explicitly enabled, the documented runtime backend is
-`openai_compatible`.
+`openai_compatible`. With `require_device_state:=true` (the default) a plan is
+refused until a fresh `DeviceState` arrives on `device_state`, because the
+preconditions cannot be verified without one; setting it false is an explicit
+offline opt-out and the dry run reports `assumed_initial_state`.
+
+The in-tree gold set (`eval/gold_set.jsonl`) pairs instructions with reference
+plans, refusals, clarifications and rejections, with the reason for each label,
+and includes required prompt-injection cases. `evaluate_ai_gold_set.py` scores a
+backend against it and prints `exact_match`, the overall score and per-category
+scores. CI runs it in the `ai-gold-set` job against the mock backend (fixture
+answers), so the parser, validator and scorer cannot rot without a live model;
+this measures the harness, not model quality. The replay backend can also score
+recorded answers, but malformed outputs are never stored as raw text and remain
+mock-only. Automated runs under the default test runner cover a recorded X5
+image and generated marker images; no live camera or model was exercised in
+this change.
 
 The model boundary is fail-closed only at workflow admission: malformed,
 timed-out, extra-field, or non-allowlisted model output is rejected before a new
@@ -304,8 +352,23 @@ deployment security, device protocol, and hardware safety system.
 
 ### ArUco Input
 
-`perception_task_adapter` detects `DICT_4X4_50` markers from an image or USB
-camera and submits through `ExecuteWorkflow`.
+`perception_task_adapter` detects `DICT_4X4_50` markers from a ROS
+`sensor_msgs/Image` topic, a single image file, or a USB camera and submits
+through `ExecuteWorkflow`. In topic mode (`input_mode:=topic`) it also
+subscribes to `sensor_msgs/CameraInfo` (`camera_info_topic`) to estimate each
+marker's pose: distance, yaw and tilt from the marker face. A visible marker
+outside the configured reachability envelope (`min_marker_distance_m`,
+`max_marker_distance_m`, `max_marker_tilt_deg`) is logged and ignored, so
+"detected" no longer implies "acted on"; the pose is attached to the trigger
+event, logged, and exposed through `last_trigger_pose()`. Frames use the image
+header timestamp for both freshness and request identity: an image whose stamp
+is missing, older than `max_image_age_ms`, or in the future is refused instead
+of advancing the confirmation streak. Set `require_calibration:=true` in topic
+mode to refuse frames until CameraInfo has supplied a valid pinhole calibration;
+the image-file and V4L2 sources remain calibration-less fallbacks behind the same
+frame-processing path. `ExecuteWorkflow` still carries a target and duration,
+not a pose: carrying the pose into a richer plan needs the plan/interface work
+tracked separately.
 
 This is a marker-based image adapter, not a vision-language model (VLM)
 integration. No VLM capability is claimed.
@@ -315,16 +378,17 @@ integration. No VLM capability is claimed.
 | `10` | `single_task` | `dock_a` |
 | `20` | `ready_then_task` | `home` |
 
-Camera mode requires three consecutive matching frames, suppresses duplicate
-submissions, rearms after five empty frames, and rejects frames containing
-multiple mapped markers. CI perception tests use generated images; the physical
+Camera and topic modes require three consecutive matching frames, suppress
+duplicate submissions, rearm after five empty frames, and reject frames
+containing multiple mapped markers. CI perception tests use generated images
+and the checked-in X5 recorded still; the physical
 X5/UVC evidence is documented below.
 
 ## Platform Status
 
 | Environment | Current status | Evidence |
 | --- | --- | --- |
-| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 268 GoogleTest cases plus 70 pytest cases defined in the checked-in test sources |
+| Windows + WSL2, x86_64 | Software verified | Isolated Ubuntu 24.04/Jazzy build; 283 GoogleTest cases plus 134 pytest cases defined in the checked-in test sources |
 | Ubuntu 24.04 + Jazzy, x86_64 | CI verified | Build, tests, configuration checks, conditional `vcan0` E2E |
 | Generic ARM64 Linux | Profile and scripts prepared; board-specific execution not claimed | `generic-arm64` Jazzy/Ubuntu 24.04 configuration |
 | RK3568 | CPU-only ARM64 profile, native run pending | No vendor NPU/GPIO/camera claims |
@@ -359,6 +423,8 @@ wiring, but not motor behavior.
 | Fixed workflow orchestration and nested ROS 2 Actions | Dynamic model-generated control flow |
 | Strict OpenAI-compatible contract and one bounded live-provider integration | Live-provider quality, availability, or prompt accuracy |
 | Physical X5 UVC capture and stable ArUco ID 10 detection | Camera calibration, adverse-lighting coverage, or model accuracy |
+| Gold-set exact-match scoring of the parser/validator harness on fixture answers | Real-model score, refusal calibration, or prompt-injection robustness of a live model |
+| Marker pose estimation on synthetic known poses and an X5 recorded still with assumed intrinsics | Calibrated hardware pose accuracy or pose-driven plan selection |
 | Physical two-adapter SocketCAN traffic plus `vcan0` protocol tests | Actuator behavior or robot closed-loop control |
 | Software `SAFE_STOP` outcomes and persisted task evidence | Hardware emergency stop or measured stopping distance |
 | Separate x86_64 Jazzy and native X5/Humble software runs | Native RK3568 execution and vendor accelerators |

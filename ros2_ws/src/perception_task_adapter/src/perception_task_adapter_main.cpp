@@ -24,6 +24,8 @@ int main(int argc, char ** argv)
         rclcpp::spin_some(node);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
+    } else if (input_mode == "topic") {
+      run_code = node->run_topic();
     } else {
       run_code = node->run_camera();
     }

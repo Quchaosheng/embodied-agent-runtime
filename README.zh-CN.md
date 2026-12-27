@@ -50,8 +50,8 @@ flowchart LR
 | `runtime_history` | SQLite 任务持久化、查询和百分位统计 |
 | `task_orchestrator` | 固定 BehaviorTree.CPP 工作流和有界子任务取消 |
 | `runtime_gateway` | Loopback gRPC、请求身份、去重和 Action 桥接 |
-| `ai_task_adapter` | 确定性规则规划器和可选 OpenAI 兼容模型适配器 |
-| `perception_task_adapter` | 可选 ArUco 图像或 USB 相机触发器 |
+| `ai_task_adapter` | 确定性规则规划器、可选 OpenAI 兼容模型适配器（结构化 plan/refuse/clarification、状态模型校验、有界重规划、常驻指令服务与会话）以及树内 gold set |
+| `perception_task_adapter` | 可选 ArUco 图像、USB 相机或 ROS `sensor_msgs/Image` 触发器，支持标定后标记位姿、可达性门控和过期帧拒绝 |
 | `runtime_bringup` | 整个运行时的 launch 描述，统一数据库路径和 stage 日志路径 |
 | `runtime_capabilities` | 运行时允许使用的工作流、目标和设备命令，一份清单 |
 
@@ -78,7 +78,7 @@ flowchart LR
 ## 已验证的软件证据
 
 2026-07-29，本机在 Ubuntu 24.04 / ROS 2 Jazzy 中完成 WSL2 隔离构建和测试，覆盖
-11 个包。仓库中已提交的测试源码当前定义了 **268 个 GoogleTest 用例和 70 个 pytest
+11 个包。仓库中已提交的测试源码当前定义了 **283 个 GoogleTest 用例和 134 个 pytest
 用例**（2026-07-29 当次记录的代码树为 119 和 18）；这是行为测试用例数，不是通过数，
 也不是 `colcon test-result` 的记录数。`scripts/count_test_cases.py` 是唯一来源：
 它统计声明数量，`--check` 在本段与代码树不一致时失败。
@@ -195,9 +195,20 @@ ARM smoke 会顺序执行各包测试，避免小型板卡上的 ROS 发现和�
 
 原有 C++ `ai_task_adapter` 继续提供离线、确定性的规则匹配。新增的
 `ai_model_adapter_node.py` 可以调用 OpenAI 兼容的 Chat Completions 或 Responses
-接口，但默认禁用。模型输出必须严格只含 `workflow_id`、`target_id`、`duration_ms` 三个字段，
-并通过白名单和时限校验后才能提交 `ExecuteWorkflow`；模型不能直接发送 CAN 或设备
-命令。
+接口，但默认禁用。配置 `capabilities_file` 时，请求模型返回的 JSON schema 由共享能力
+清单生成，三种结果是一等答案：`plan`（单个或受步数上限约束的 `steps` 序列）、
+`refuse(reason)` 与 `needs_clarification(question, options)`。拒绝和提问会带着模型给出的
+原因记录，有独立退出码（7/8），且不计入 plans 失败指标；格式错误或越界仍按拒绝处理。
+计划在派发前会针对小型状态模型回放校验；`dry_run:=true` 只打印校验后的计划与预期状态
+迁移。派发失败或校验拒绝后，最多进行 `max_replans`（默认 1）次有界重规划，提示词携带
+上一次结果、故障码和观测到的 `DeviceState`。模型不能直接发送 CAN 或设备命令。
+
+常驻版本 `ai_instruction_service_node.py` 提供 `submit_instruction`（`text`、`session_id`
+→ accepted、handle、outcome、退出码）和 `reset_instruction_session`。每个会话保留有界
+的已完成轮次并在下一条指令时交给模型；每次模型调用、校验、结果与失败都同时带 session id
+和 request id 记录。`submit_instruction_client.py` 是脚本用的轻量 CLI 客户端，一次性的
+`ai_model_adapter_node.py` 入口仍保留。同一时刻只处理一条指令，且仍走同一解析器、校验器
+和 `ExecuteWorkflow` 边界。
 
 使用带密钥的接口时必须使用 HTTPS；密钥只放环境变量，不写入 YAML 或日志：
 
@@ -212,7 +223,7 @@ ros2 run ai_task_adapter ai_model_adapter_node.py --ros-args \
 使用本地 Ollama 兼容接口时，将 `model_endpoint` 改为
 `http://127.0.0.1:11434/v1/chat/completions`，`model_name` 改为已安装模型，并把
 `api_key_env` 设为空字符串。请求有超时限制、拒绝重定向，响应最大 1 MiB；额外字段、
-输入最多 4096 字符、输出最多 128 tokens。额外字段、越界时长和非白名单目标都会在
+输入最多 4096 字符、输出最多 256 tokens。额外字段、越界时长和非白名单目标都会在
 进入 ROS Action 前失败关闭。Goal 响应和 Action 结果同样有超时边界；结果超时会请求
 取消并按失败退出。
 
@@ -222,18 +233,47 @@ ros2 run ai_task_adapter ai_model_adapter_node.py --ros-args \
 质量、可用性或执行器运动。
 
 CI 使用本地假模型接口验证 HTTP 协议和契约用例。安装配置默认保持 `disabled`；显式
-启用时，本文档的运行 backend 是 `openai_compatible`。模型准入边界只在工作流接纳前
-失败关闭：格式错误、超时、额外字段或非白名单输出会在提交新的 `ExecuteWorkflow`
-goal 前被拒绝。这不会取消已经接纳的 goal，也不提供 ROS 2/DDS 授权、CAN 鉴权或物理
-急停保证；这些分别属于 Action 取消路径、部署安全、设备协议和硬件安全系统。
+启用时，本文档的运行 backend 是 `openai_compatible`。默认 `require_device_state:=true`，
+在没有新鲜 `DeviceState` 时拒绝计划，因为无法验证前置条件；设为 false 是显式的离线
+例外，dry run 会报告 `assumed_initial_state`。
+
+树内 gold set（`eval/gold_set.jsonl`）为每条指令保存参考 plan/refusal/clarification/invalid
+及标注原因，并包含必需的提示词注入类别。`evaluate_ai_gold_set.py` 对后端评分并输出
+`exact_match`、总分数和分类别分数；CI 的 `ai-gold-set` 作业用 mock 后端（fixture 答案）
+运行，保证解析器、校验器和评分器本身不腐化，这不代表真实模型质量。replay 后端可回放
+录制答案，但畸形输出不会以原文保存，因此仅由 mock 覆盖。本次改动没有使用真实摄像头或
+真实模型。
+
+模型准入边界只在工作流接纳前失败关闭：格式错误、超时、额外字段或非白名单输出会在
+提交新的 `ExecuteWorkflow` goal 前被拒绝。这不会取消已经接纳的 goal，也不提供
+ROS 2/DDS 授权、CAN 鉴权或物理急停保证；这些分别属于 Action 取消路径、部署安全、
+设备协议和硬件安全系统。
 
 ### ArUco 输入
 
-`perception_task_adapter` 从图像或 USB 相机检测 `DICT_4X4_50` 标记，并通过
-`ExecuteWorkflow` 提交：ID `10` 映射 `single_task/dock_a`，ID `20` 映射
-`ready_then_task/home`。相机模式要求连续三帧一致、抑制重复提交，在五帧空画面后
-重新启用，并拒绝包含多个已映射标记的画面。CI 感知测试使用生成图像，下面单独
-展示 X5 实体摄像头证据。
+`perception_task_adapter` 可从 ROS `sensor_msgs/Image` 话题、单张图像文件或 USB 相机
+检测 `DICT_4X4_50` 标记，并通过 `ExecuteWorkflow` 提交：ID `10` 映射
+`single_task/dock_a`，ID `20` 映射 `ready_then_task/home`。话题模式
+（`input_mode:=topic`）同时订阅 `sensor_msgs/CameraInfo`（`camera_info_topic`）来估计
+标记位姿（距离、偏航和倾角）；可见但超出可达范围（`min_marker_distance_m`、
+`max_marker_distance_m`、`max_marker_tilt_deg`）的标记会被记录并忽略，“检测到”不再等于
+“会执行”。位姿会写入触发事件、日志，并通过 `last_trigger_pose()` 暴露。图像帧使用
+header 时间戳判断新鲜度和请求标识：缺失、超过 `max_image_age_ms` 或来自未来的时间戳
+会被拒绝，也不会推进确认计数。话题模式下可设置 `require_calibration:=true`，在
+CameraInfo 给出有效针孔标定前拒绝帧；图像文件和 V4L2 仍作为无标定的回退源共用同一帧
+处理路径。`ExecuteWorkflow` 目前只携带目标和时长，不携带位姿；把位姿带入更丰富的计划
+需要另行跟踪的计划/接口工作。
+
+```bash
+ros2 run perception_task_adapter perception_task_adapter_node --ros-args \
+  --params-file "$(ros2 pkg prefix perception_task_adapter)/share/perception_task_adapter/config/perception_task_adapter.yaml" \
+  -p input_mode:=topic -p image_topic:=image_raw \
+  -p camera_info_topic:=camera_info -p require_calibration:=true
+```
+
+相机和话题模式要求连续三帧一致、抑制重复提交，在五帧空画面后重新启用，并拒绝包含多个
+已映射标记的画面。CI 感知测试使用生成图像和仓库内的 X5 录制静帧，下面单独展示 X5
+实体摄像头证据。
 
 这是基于标记的图像适配器，不是视觉语言模型（VLM）集成；本文不声称具备 VLM 能力。
 
@@ -246,7 +286,7 @@ goal 前被拒绝。这不会取消已经接纳的 goal，也不提供 ROS 2/DDS
 
 | 环境 | 当前状态 | 证据 |
 | --- | --- | --- |
-| Windows + WSL2 x86_64 | 软件已验证 | Ubuntu 24.04/Jazzy 隔离构建；已提交测试源码定义 268 个 GoogleTest 用例和 70 个 pytest 用例 |
+| Windows + WSL2 x86_64 | 软件已验证 | Ubuntu 24.04/Jazzy 隔离构建；已提交测试源码定义 283 个 GoogleTest 用例和 134 个 pytest 用例 |
 | Ubuntu 24.04 + Jazzy x86_64 | CI 已验证 | 构建、测试、配置检查和条件式 `vcan0` E2E |
 | 通用 ARM64 Linux | 配置和脚本已准备，不声称板卡已验证 | `generic-arm64` Jazzy/Ubuntu 24.04 配置 |
 | RK3568 | CPU-only ARM64 配置，等待原生运行 | 不声明厂商 NPU/GPIO/相机能力 |
@@ -274,6 +314,8 @@ goal 前被拒绝。这不会取消已经接纳的 goal，也不提供 ROS 2/DDS
 | 固定工作流和嵌套 ROS 2 Action | 模型动态生成控制流 |
 | 本地假接口验证的严格 OpenAI 兼容模型契约 | 真实模型质量、可用性或提示词准确率 |
 | X5 实体 UVC 和稳定 ArUco ID 10 检测 | 相机标定、复杂光照覆盖或模型准确率 |
+| 解析器/校验器 harness 在 fixture 答案上的 gold set 精确匹配评分 | 真实模型分数、拒绝校准或真实模型的注入鲁棒性 |
+| 合成已知位姿与假设内参的 X5 录制静帧上的标记位姿估计 | 标定后的硬件位姿精度或位姿驱动的计划选择 |
 | 双适配器物理 SocketCAN 通信和 `vcan0` 协议测试 | 执行器行为或机器人闭环控制 |
 | 软件 `SAFE_STOP` 和持久化任务证据 | 硬件急停或实测停止距离 |
 | 分开的 x86_64 Jazzy 和 X5/Humble 原生运行 | RK3568 原生执行和厂商加速器 |

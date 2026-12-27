@@ -18,8 +18,9 @@ artifact.
 | [gRPC](https://github.com/grpc/grpc) | Loopback RPC transport in `runtime_gateway` | Apache-2.0 |
 | [Protocol Buffers](https://github.com/protocolbuffers/protobuf) | Gateway service and message serialization | BSD-3-Clause |
 | [SQLite](https://sqlite.org/) | Durable task history in `runtime_history` | Public domain |
-| [OpenCV](https://opencv.org/) | Image and USB-camera input plus ArUco detection | Apache-2.0 for current OpenCV 4 releases; verify the installed version |
+| [OpenCV](https://opencv.org/) | Image and USB-camera input plus ArUco detection and marker pose estimation | Apache-2.0 for current OpenCV 4 releases; verify the installed version |
 | [Linux SocketCAN](https://docs.kernel.org/networking/can.html) | CAN raw sockets and the `vcan0` software interface | Linux kernel UAPI: GPL-2.0-only WITH Linux-syscall-note |
+| [PyYAML](https://pyyaml.org/) | Reads the shared capability manifest into the AI adapter schema and gold-set runner | MIT |
 
 ## Test, Tooling, and CI Dependencies
 

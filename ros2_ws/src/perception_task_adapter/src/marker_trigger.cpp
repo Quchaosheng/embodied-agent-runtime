@@ -110,7 +110,7 @@ std::optional<TriggerEvent> MarkerTrigger::observe(
   armed_ = false;
   streak_id_.reset();
   streak_frames_ = 0;
-  return TriggerEvent{mapping};
+  return TriggerEvent{mapping, std::nullopt};
 }
 
 void MarkerTrigger::on_terminal()

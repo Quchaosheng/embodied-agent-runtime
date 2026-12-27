@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "perception_task_adapter/marker_pose.hpp"
+
 namespace perception_task_adapter
 {
 
@@ -18,6 +20,8 @@ struct MarkerMapping
 struct TriggerEvent
 {
   MarkerMapping mapping;
+  // Filled by the node when a calibrated pose was estimated for this marker.
+  std::optional<MarkerPose> pose;
 };
 
 class MarkerTrigger

@@ -1,11 +1,31 @@
 perception_task_adapter:
   ros__parameters:
+    # image: one file; camera: V4L2 device; topic: sensor_msgs/Image (+ CameraInfo).
+    # The file and V4L2 sources remain as calibration-less fallbacks behind the
+    # same frame-processing path; topic mode is the ROS-camera input.
     input_mode: image
     image_path: ""
     camera_index: 0
+    image_topic: image_raw
+    camera_info_topic: camera_info
     marker_ids: [10, 20]
     workflow_ids: [single_task, ready_then_task]
     target_ids: [dock_a, home]
     allowed_duration_ms: 3000
     confirm_frames: 3
     rearm_missing_frames: 5
+    # Marker edge length used by pose estimation, in metres.
+    marker_size_m: 0.1
+    # Reachability gate applied when a calibrated pose is available: a visible
+    # marker outside this envelope does not start a workflow.
+    min_marker_distance_m: 0.05
+    max_marker_distance_m: 5.0
+    max_marker_tilt_deg: 60.0
+    # Topic mode only: refuse frames until CameraInfo has supplied a valid
+    # pinhole calibration. Leave false for the file/V4L2 fallbacks.
+    require_calibration: false
+    # Topic mode only: an image whose header stamp is missing, older than
+    # max_image_age_ms, or further in the future than max_image_future_skew_ms
+    # is refused instead of acted on.
+    max_image_age_ms: 2000
+    max_image_future_skew_ms: 100
