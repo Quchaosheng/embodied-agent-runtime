@@ -5,9 +5,11 @@
 # one parameter list each in the model, ArUco and rule adapters. Four of them
 # could disagree without anything reporting it.
 #
-# Read by: runtime_gateway, task_orchestrator, task_executor, device_bridge and
-# the three adapters. A node whose config file is missing or which is started
-# without `capabilities_file` falls back to its own parameters, and says so.
+# Read by: runtime_gateway, task_orchestrator, task_executor and device_bridge.
+# The adapters still carry their own input allowlists (see docs/history/022); they
+# are not enforcement points. A node started without `capabilities_file` falls
+# back to its own built-in parameters; only the orchestrator logs when it loads a
+# manifest, so the absence of that log is not proof the fallback is in use.
 version: 1
 
 # A workflow is what a caller may ask for. Its `steps` are what the orchestrator
