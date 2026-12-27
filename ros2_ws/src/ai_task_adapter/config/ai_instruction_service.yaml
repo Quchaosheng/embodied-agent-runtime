@@ -1,0 +1,44 @@
+ai_instruction_service:
+  ros__parameters:
+    mode: disabled
+    api_style: chat_completions
+    model_endpoint: https://api.openai.com/v1/chat/completions
+    model_name: gpt-4.1-mini
+    api_key_env: OPENAI_API_KEY
+    model_timeout_sec: 10.0
+    observation_timestamp_ns: 0
+    observation_ttl_ms: 3000
+    inference_deadline_ms: 2500
+    model_output_version: workflow-plan/v1
+    model_record_path: ""
+    model_replay_path: ""
+    model_metrics_path: ""
+    model_fault_mode: none
+    model_dedup_window_ms: 5000
+    model_failure_window_ms: 30000
+    model_failure_storm_count: 3
+    observation_max_future_skew_ms: 100
+    mock_response: '{"outcome":"plan","workflow_id":"single_task","target_id":"dock_a","duration_ms":1000}'
+    action_server_wait_sec: 2.0
+    action_result_timeout_sec: 15.0
+    late_acceptance_grace_sec: 3.0
+    max_duration_ms: 5000
+    workflow_ids:
+      - single_task
+      - ready_then_task
+    targets:
+      - dock_a
+      - home
+    capabilities_file: ""
+    max_plan_steps: 1
+    dry_run: false
+    max_replans: 1
+    device_state_topic: device_state
+    device_state_ttl_ms: 3000
+    require_device_state: true
+    # Bounded session context: last N completed turns per session and at most
+    # max_sessions sessions kept in memory (least-recently-used is dropped).
+    session_history_size: 8
+    max_sessions: 32
+    submit_service_name: submit_instruction
+    reset_service_name: reset_instruction_session

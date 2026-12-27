@@ -1,0 +1,15 @@
+# Submit one natural-language instruction to the resident AI service.
+#
+# `session_id` names the bounded conversation context; an empty or oversized id
+# is rejected. The response carries whether the request was accepted, the
+# request handle (`request_id`) used in model records and ExecuteWorkflow goals,
+# the terminal outcome label and the process-style exit code the one-shot CLI
+# would have returned.
+string text
+string session_id
+---
+bool accepted
+string request_id
+string outcome
+uint8 exit_code
+string message

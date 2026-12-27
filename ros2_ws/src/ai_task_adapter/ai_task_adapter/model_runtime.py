@@ -43,6 +43,7 @@ class ModelRuntimeErrorCode:
     DUPLICATE_RESPONSE = 'duplicate_response'
     FALLBACK_STORM = 'fallback_storm'
     INVALID_PLAN = 'invalid_plan'
+    PLAN_REJECTED = 'plan_rejected'
     REPLAY_MISS = 'replay_miss'
     SERVICE_CRASH = 'service_crash'
     STALE_OUTPUT = 'stale_output'
@@ -58,6 +59,7 @@ class ModelRequestContext:
     deadline_ns: int
     request_fingerprint: str
     output_version: str = MODEL_OUTPUT_VERSION
+    session_id: str = ''
 
     def expired(self, now_ns: int | None = None) -> bool:
         current_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
@@ -66,6 +68,7 @@ class ModelRequestContext:
     def public_dict(self) -> dict[str, object]:
         return {
             'request_id': self.request_id,
+            'session_id': self.session_id,
             'observation_timestamp_ns': self.observation_timestamp_ns,
             'created_timestamp_ns': self.created_timestamp_ns,
             'deadline_ns': self.deadline_ns,
@@ -106,6 +109,7 @@ def make_request_context(
     inference_deadline_ms: int,
     output_version: str = MODEL_OUTPUT_VERSION,
     now_ns: int | None = None,
+    session_id: str = '',
 ) -> ModelRequestContext:
     if not request_id or not request:
         raise ValueError('request_id and request are required')
@@ -124,6 +128,7 @@ def make_request_context(
         deadline_ns=min(observation_deadline_ns, inference_deadline_ns),
         request_fingerprint=hashlib.sha256(request.encode('utf-8')).hexdigest(),
         output_version=output_version,
+        session_id=session_id,
     )
 
 
@@ -152,6 +157,7 @@ class OpenAICompatibleBackend(ModelBackend):
         max_duration_ms: int,
         timeout_sec: float,
         api_style: str,
+        max_steps: int = 1,
     ) -> None:
         self._endpoint = endpoint
         self._model_name = model_name
@@ -161,6 +167,7 @@ class OpenAICompatibleBackend(ModelBackend):
         self._max_duration_ms = int(max_duration_ms)
         self._timeout_sec = float(timeout_sec)
         self._api_style = api_style
+        self._max_steps = int(max_steps)
 
     @property
     def name(self) -> str:
@@ -181,6 +188,7 @@ class OpenAICompatibleBackend(ModelBackend):
                 self._max_duration_ms,
                 self._timeout_sec,
                 self._api_style,
+                self._max_steps,
             )
         except ModelTransportError as error:
             message = str(error).lower()
@@ -232,19 +240,76 @@ class ReplayBackend(ModelBackend):
             for row in self._records
             if row['request']['request_fingerprint'] == context.request_fingerprint
             and row['request']['output_version'] == context.output_version
-            and row['status'] == 'accepted'
-            and isinstance(row.get('plan'), dict)
+            and _replayable(row)
         ]
         if len(matches) != 1:
             return BackendResult(
                 self.name, None, 0, ModelRuntimeErrorCode.REPLAY_MISS, replayed=True
             )
+        row = matches[0]
+        content = _replay_content(row)
+        if content is None:
+            return BackendResult(
+                self.name, None, 0, ModelRuntimeErrorCode.REPLAY_MISS, replayed=True
+            )
         return BackendResult(
             self.name,
-            json.dumps(matches[0]['plan'], sort_keys=True, separators=(',', ':')),
-            int(matches[0]['result']['latency_ns']),
+            content,
+            int(row['result']['latency_ns']),
             replayed=True,
         )
+
+
+REPLAYABLE_STATUSES = frozenset({'accepted', 'refused', 'clarification'})
+
+
+def _replayable(row: dict[str, Any]) -> bool:
+    status = row.get('status')
+    if status == 'accepted':
+        return isinstance(row.get('plan'), dict) or _valid_steps(row.get('steps'))
+    detail = row.get('detail')
+    if not isinstance(detail, dict):
+        return False
+    if status == 'refused':
+        return isinstance(detail.get('reason'), str) and bool(detail['reason'])
+    if status == 'clarification':
+        return (
+            isinstance(detail.get('question'), str) and bool(detail['question'])
+            and isinstance(detail.get('options'), list)
+            and bool(detail['options'])
+        )
+    return False
+
+
+def _valid_steps(value: object) -> bool:
+    return (
+        isinstance(value, list) and bool(value)
+        and all(isinstance(step, dict) and set(step) == {'workflow_id', 'target_id', 'duration_ms'}
+                for step in value)
+    )
+
+
+def _replay_content(row: dict[str, Any]) -> str | None:
+    status = row['status']
+    if status == 'accepted':
+        if isinstance(row.get('plan'), dict):
+            return json.dumps(row['plan'], sort_keys=True, separators=(',', ':'))
+        return json.dumps(
+            {'outcome': 'plan', 'steps': list(row['steps'])},
+            sort_keys=True, separators=(',', ':'),
+        )
+    detail = row['detail']
+    if status == 'refused':
+        response = {'outcome': 'refuse', 'reason': detail['reason']}
+    elif status == 'clarification':
+        response = {
+            'outcome': 'needs_clarification',
+            'question': detail['question'],
+            'options': list(detail['options']),
+        }
+    else:
+        return None
+    return json.dumps(response, sort_keys=True, separators=(',', ':'))
 
 
 class FaultInjectingBackend(ModelBackend):
@@ -368,8 +433,11 @@ class ModelRecorder:
         status: str,
         reason_code: str,
         plan: ModelWorkflowPlan | None,
+        outcome: str = '',
+        detail: dict[str, object] | None = None,
+        steps: Iterable[ModelWorkflowPlan] | None = None,
     ) -> dict[str, object]:
-        if status not in {'accepted', 'rejected'}:
+        if status not in {'accepted', 'rejected', 'refused', 'clarification', 'result'}:
             raise ValueError('invalid model record status')
         plan_value = None
         if plan is not None:
@@ -378,6 +446,16 @@ class ModelRecorder:
                 'target_id': plan.target_id,
                 'duration_ms': plan.duration_ms,
             }
+        steps_value = None
+        if steps is not None:
+            steps_value = [
+                {
+                    'workflow_id': step.workflow_id,
+                    'target_id': step.target_id,
+                    'duration_ms': step.duration_ms,
+                }
+                for step in steps
+            ]
         row: dict[str, object] = {
             'schema_version': RECORDING_SCHEMA_VERSION,
             'request': context.public_dict(),
@@ -385,6 +463,9 @@ class ModelRecorder:
             'status': status,
             'reason_code': reason_code,
             'plan': plan_value,
+            'steps': steps_value,
+            'outcome': outcome,
+            'detail': dict(detail) if detail else {},
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._path.open('a', encoding='utf-8', newline='\n') as handle:
@@ -424,7 +505,26 @@ def read_records(path: str | Path) -> list[dict[str, Any]]:
             or not isinstance(latency_ns, int)
             or isinstance(latency_ns, bool)
             or latency_ns < 0
-            or row.get('status') not in {'accepted', 'rejected'}
+            or row.get('status') not in
+            {'accepted', 'rejected', 'refused', 'clarification', 'result'}
+        ):
+            raise ValueError(f'invalid model recording fields at line {line_number}')
+        detail = row.get('detail', {})
+        if not isinstance(detail, dict):
+            raise ValueError(f'invalid model recording fields at line {line_number}')
+        if row['status'] == 'accepted' and not (
+            isinstance(row.get('plan'), dict) or _valid_steps(row.get('steps'))
+        ):
+            raise ValueError(f'invalid model recording fields at line {line_number}')
+        if row['status'] == 'refused' and (
+            not isinstance(detail.get('reason'), str) or not detail['reason']
+        ):
+            raise ValueError(f'invalid model recording fields at line {line_number}')
+        if row['status'] == 'clarification' and (
+            not isinstance(detail.get('question'), str)
+            or not detail['question']
+            or not isinstance(detail.get('options'), list)
+            or not detail['options']
         ):
             raise ValueError(f'invalid model recording fields at line {line_number}')
         records.append(row)
@@ -436,12 +536,16 @@ class ModelRuntimeMetrics:
     request_count: int = 0
     accepted_count: int = 0
     rejected_count: int = 0
+    refused_count: int = 0
+    clarification_count: int = 0
+    replan_count: int = 0
     backend_failure_count: int = 0
     degraded_count: int = 0
     task_success_count: int = 0
     task_failure_count: int = 0
     latency_ns: list[int] = field(default_factory=list)
     reason_counts: dict[str, int] = field(default_factory=dict)
+    refusal_reason_counts: dict[str, int] = field(default_factory=dict)
 
     def begin_request(self) -> None:
         self.request_count += 1
@@ -458,6 +562,21 @@ class ModelRuntimeMetrics:
         self.rejected_count += 1
         self.reason_counts[reason_code] = self.reason_counts.get(reason_code, 0) + 1
 
+    def note_refusal(self, reason: str = '') -> None:
+        # A refusal is a successful interaction, not a plan failure: it is
+        # counted on its own and never increments rejected_count.
+        self.refused_count += 1
+        key = reason.strip() or 'unspecified'
+        self.refusal_reason_counts[key] = self.refusal_reason_counts.get(key, 0) + 1
+
+    def note_clarification(self) -> None:
+        self.clarification_count += 1
+
+    def note_replan(self) -> None:
+        # Counted separately from model failures: a re-plan is a bounded retry
+        # the adapter chose to make, not a rejected plan.
+        self.replan_count += 1
+
     def note_task(self, succeeded: bool) -> None:
         if succeeded:
             self.task_success_count += 1
@@ -467,13 +586,20 @@ class ModelRuntimeMetrics:
     def snapshot(self) -> dict[str, object]:
         task_count = self.task_success_count + self.task_failure_count
         return {
-            'schema_version': 'model-runtime-metrics/v1',
+            'schema_version': 'model-runtime-metrics/v2',
             'request_count': self.request_count,
             'accepted_count': self.accepted_count,
             'rejected_count': self.rejected_count,
+            'refused_count': self.refused_count,
+            'clarification_count': self.clarification_count,
+            'replan_count': self.replan_count,
             'backend_failure_count': self.backend_failure_count,
             'degraded_count': self.degraded_count,
+            'task_success_count': self.task_success_count,
+            'task_failure_count': self.task_failure_count,
             'rejection_rate': _divide(self.rejected_count, self.request_count),
+            'refusal_rate': _divide(self.refused_count, self.request_count),
+            'clarification_rate': _divide(self.clarification_count, self.request_count),
             'degradation_rate': _divide(self.degraded_count, self.request_count),
             'task_success_rate': _divide(self.task_success_count, task_count),
             'model_latency_ms': {
@@ -482,6 +608,7 @@ class ModelRuntimeMetrics:
                 'p99': _percentile_ms(self.latency_ns, 0.99),
             },
             'reason_counts': dict(sorted(self.reason_counts.items())),
+            'refusal_reason_counts': dict(sorted(self.refusal_reason_counts.items())),
         }
 
     def write(self, path: str | Path) -> None:

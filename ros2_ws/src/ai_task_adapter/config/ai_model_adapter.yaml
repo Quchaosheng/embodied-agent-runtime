@@ -21,7 +21,7 @@ ai_model_adapter:
     model_failure_window_ms: 30000
     model_failure_storm_count: 3
     observation_max_future_skew_ms: 100
-    mock_response: '{"workflow_id":"single_task","target_id":"dock_a","duration_ms":1000}'
+    mock_response: '{"outcome":"plan","workflow_id":"single_task","target_id":"dock_a","duration_ms":1000}'
     action_result_timeout_sec: 15.0
     max_duration_ms: 5000
     workflow_ids:
@@ -30,3 +30,18 @@ ai_model_adapter:
     targets:
       - dock_a
       - home
+    # Empty keeps the local workflow_ids/targets/max_duration_ms/max_plan_steps
+    # parameters. Point it at runtime_capabilities' capabilities.yaml to take
+    # all allowlists, bounds and preconditions from the shared manifest.
+    capabilities_file: ""
+    max_plan_steps: 1
+    # Dry-run validates and prints the plan plus expected transitions without
+    # dispatching. Re-plans are bounded by max_replans (0..5).
+    dry_run: false
+    max_replans: 1
+    device_state_topic: device_state
+    device_state_ttl_ms: 3000
+    # True refuses a plan when no fresh DeviceState has been observed. Plan
+    # preconditions cannot be verified without one; set false only for an
+    # offline adapter check and expect assumed_initial_state in the dry run.
+    require_device_state: true

@@ -1,0 +1,5 @@
+# Drop the bounded conversation context for one session.
+string session_id
+---
+bool cleared
+string message

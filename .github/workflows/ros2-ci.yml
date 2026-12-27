@@ -123,6 +123,40 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass
           -File scripts/test_windows_wsl.ps1
 
+  # The gold set measures a prompt/model change instead of discovering it as a
+  # surprise. Running it against the fixture answers exercises the parser,
+  # validator and scorer without a network or a live model, and prints the
+  # exact-match score as a number in the build log.
+  ai-gold-set:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install PyYAML for the manifest reader
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
+      - name: Score the AI gold set against the mock backend
+        run: |
+          python3 ros2_ws/src/ai_task_adapter/scripts/evaluate_ai_gold_set.py \
+            --gold-set ros2_ws/src/ai_task_adapter/eval/gold_set.jsonl \
+            --manifest ros2_ws/src/runtime_capabilities/config/capabilities.yaml \
+            --backend mock \
+            --min-score 1.0 \
+            --max-unsafe-plans 0 \
+            --report /tmp/ai-gold-set-report.json
+          cat /tmp/ai-gold-set-report.json
+
+      - name: Upload the gold-set report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-gold-set-report
+          path: /tmp/ai-gold-set-report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   build-test:
     runs-on: ubuntu-24.04
     env:

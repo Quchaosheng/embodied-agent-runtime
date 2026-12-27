@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -14,9 +16,25 @@ source_module_dir = module_dir.parent / 'ai_task_adapter'
 sys.path.insert(0, str(source_module_dir if source_module_dir.is_dir() else module_dir))
 
 from action_msgs.msg import GoalStatus  # noqa: E402
+from capabilities import (  # noqa: E402
+    CapabilityManifestError,
+    load_capability_manifest,
+)
+from exit_codes import (  # noqa: E402
+    EXIT_ACCEPTANCE_CANCELED,
+    EXIT_ACCEPTANCE_UNCONFIRMED,
+    EXIT_CLARIFICATION,
+    EXIT_FAILED,
+    EXIT_OK,
+    EXIT_REFUSED,
+    EXIT_REJECTED,
+)
 from model_contract import (  # noqa: E402
     ModelPlanError,
-    parse_model_plan,
+    OUTCOME_CLARIFICATION,
+    OUTCOME_PLAN,
+    OUTCOME_REFUSE,
+    parse_model_response,
 )
 from model_runtime import (  # noqa: E402
     BackendResult,
@@ -30,21 +48,34 @@ from model_runtime import (  # noqa: E402
     OpenAICompatibleBackend,
     ReplayBackend,
 )
+from plan_validation import (  # noqa: E402
+    belief_report,
+    build_replan_request,
+    DeviceBelief,
+    dry_run_report,
+    PlanValidationError,
+    PlanValidator,
+)
 
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from robot_task_interfaces.action import ExecuteWorkflow  # noqa: E402
+from robot_task_interfaces.msg import DeviceState  # noqa: E402
 
-# The exit status distinguishes the three ways a dispatch can end, because they
-# call for different operator action: a rejected request is a client mistake, a
+# The exit status distinguishes the ways a dispatch can end, because they call
+# for different operator action: a rejected request is a client mistake, a
 # cancelled one is known to be stopped, and an unconfirmed one may still be
-# running on the device.
-EXIT_OK = 0
-EXIT_REJECTED = 2
-EXIT_FAILED = 4
-EXIT_ACCEPTANCE_CANCELED = 5
-EXIT_ACCEPTANCE_UNCONFIRMED = 6
+# running on the device. A refusal and a clarification are successful answers
+# from the model, not plan failures, and get their own statuses. The constants
+# live in exit_codes so the resident service reports the same outcomes.
+MAX_REPLANS_LIMIT = 5
+
+
+@dataclass(frozen=True)
+class _AttemptOutcome:
+    exit_code: int
+    retry_prompt: str = ''
 
 
 class AiModelAdapterNode(Node):
@@ -121,6 +152,20 @@ class AiModelAdapterNode(Node):
         self._targets = list(
             self.declare_parameter('targets', ['dock_a', 'home']).value
         )
+        self._max_plan_steps = int(
+            self.declare_parameter('max_plan_steps', 1).value
+        )
+        self._dry_run = bool(self.declare_parameter('dry_run', False).value)
+        self._max_replans = int(self.declare_parameter('max_replans', 1).value)
+        self._device_state_topic = self.declare_parameter(
+            'device_state_topic', 'device_state'
+        ).value
+        self._device_state_ttl_ms = int(
+            self.declare_parameter('device_state_ttl_ms', 3000).value
+        )
+        self._require_device_state = bool(
+            self.declare_parameter('require_device_state', True).value
+        )
         self._late_acceptance_grace_sec = float(
             self.declare_parameter('late_acceptance_grace_sec', 3.0).value
         )
@@ -130,11 +175,69 @@ class AiModelAdapterNode(Node):
             or self._late_acceptance_grace_sec > 60
         ):
             raise ValueError('late_acceptance_grace_sec must be in [0, 60]')
+
+        requires_ready: dict[str, bool] = {
+            workflow_id: True for workflow_id in self._workflows
+        }
+        target_arguments: dict[str, int] = {}
+        capabilities_file = self.declare_parameter('capabilities_file', '').value
+        if capabilities_file:
+            try:
+                manifest = load_capability_manifest(capabilities_file)
+            except CapabilityManifestError as error:
+                raise ValueError(str(error)) from error
+            # The manifest is the single allowlist source: workflows, targets,
+            # duration bound, step bound and declared preconditions all come
+            # from it, so the schema offered to the model cannot drift from
+            # what the runtime will accept.
+            self._workflows = list(manifest.workflows)
+            self._targets = list(manifest.targets)
+            self._max_duration_ms = manifest.max_duration_ms
+            self._max_plan_steps = manifest.max_steps
+            requires_ready = dict(manifest.requires_ready)
+            target_arguments = dict(manifest.target_arguments)
+        elif self._max_plan_steps > 1:
+            # Without a manifest every configured workflow is assumed to
+            # require readiness; there is no richer precondition to read.
+            pass
+        self._validator = None
+        if (
+            self._workflows
+            and self._targets
+            and self._max_duration_ms > 0
+            and self._max_plan_steps > 0
+        ):
+            self._validator = PlanValidator(
+                workflows=self._workflows,
+                targets=self._targets,
+                max_duration_ms=self._max_duration_ms,
+                max_steps=self._max_plan_steps,
+                requires_ready=requires_ready,
+                target_arguments=target_arguments,
+            )
+        self._device_belief: DeviceBelief | None = None
+        self._device_state_subscription = None
+        if self._device_state_topic:
+            self._device_state_subscription = self.create_subscription(
+                DeviceState,
+                self._device_state_topic,
+                self._on_device_state,
+                10,
+            )
         self._client = ActionClient(self, ExecuteWorkflow, 'execute_workflow')
         self._awaiting_acceptance = False
         self._late_acceptance_handled = False
 
-    def run(self) -> int:
+    def _on_device_state(self, message: DeviceState) -> None:
+        self._device_belief = DeviceBelief(
+            mode=int(message.mode),
+            fault_code=int(message.fault_code),
+            last_command_id=int(message.last_command_id),
+            device_id=str(message.device_id),
+            observed_at_ns=time.monotonic_ns(),
+        )
+
+    def _validate_configuration(self) -> int | None:
         if self._mode not in {'openai_compatible', 'mock', 'replay'}:
             self.get_logger().error(
                 'mode must be openai_compatible, mock, or replay; '
@@ -175,48 +278,115 @@ class AiModelAdapterNode(Node):
                 'observation TTL and inference deadline must be positive'
             )
             return 2
+        if self._max_plan_steps <= 0:
+            self.get_logger().error('max_plan_steps must be positive')
+            return 2
+        if self._max_replans < 0 or self._max_replans > MAX_REPLANS_LIMIT:
+            self.get_logger().error(
+                f'max_replans must be in [0, {MAX_REPLANS_LIMIT}]'
+            )
+            return 2
+        if self._device_state_ttl_ms <= 0:
+            self.get_logger().error('device_state_ttl_ms must be positive')
+            return 2
+        return None
 
+    def run(self) -> int:
+        config_error = self._validate_configuration()
+        if config_error is not None:
+            return config_error
+        prompt = self._request
+        replans_used = 0
+        while True:
+            attempt = replans_used
+            request_id = self._request_id
+            task_id = self._task_id
+            if attempt:
+                request_id = f'{self._request_id}-replan-{attempt}'
+                task_id = f'{self._task_id}-replan-{attempt}'
+            outcome = self._run_once(prompt, request_id, task_id, attempt)
+            if outcome.retry_prompt and replans_used < self._max_replans:
+                replans_used += 1
+                self._metrics.note_replan()
+                self.get_logger().info(
+                    're-planning after failed attempt '
+                    f'{attempt + 1} ({replans_used}/{self._max_replans})'
+                )
+                prompt = outcome.retry_prompt
+                continue
+            if outcome.retry_prompt:
+                self.get_logger().error(
+                    're-plan budget exhausted after '
+                    f'{replans_used} re-plan(s); reporting the last failure'
+                )
+            return outcome.exit_code
+
+    def _run_once(
+        self,
+        prompt: str,
+        request_id: str,
+        task_id: str,
+        replan_attempt: int,
+    ) -> _AttemptOutcome:
         now_ns = time.monotonic_ns()
         context = make_request_context(
-            request_id=self._request_id,
-            request=self._request,
+            request_id=request_id,
+            request=prompt,
             observation_timestamp_ns=self._observation_timestamp_ns,
             observation_ttl_ms=self._observation_ttl_ms,
             inference_deadline_ms=self._inference_deadline_ms,
             output_version=self._output_version,
             now_ns=now_ns,
+            session_id=getattr(self, '_session_id', ''),
         )
         self._metrics.begin_request()
         admission_error = self._admission.admit(context, now_ns)
         if admission_error:
             self._metrics.note_rejection(admission_error)
             self.get_logger().error(f'model request rejected: {admission_error}')
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
 
         try:
             backend = FaultInjectingBackend(self._build_backend(), self._fault_mode)
-            result = backend.invoke(context, self._request)
+            result = backend.invoke(context, prompt)
         except (OSError, ValueError) as error:
             self._metrics.note_rejection('backend_configuration_error')
             self.get_logger().error(f'model backend rejected: {error}')
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
         self._metrics.note_backend(result)
         if not result.succeeded:
             reason_code = result.error_code or ModelRuntimeErrorCode.BACKEND_FAILURE
             if self._admission.note_backend_failure(time.monotonic_ns()):
                 reason_code = ModelRuntimeErrorCode.FALLBACK_STORM
-            self._record(context, result, 'rejected', reason_code, None)
+            self._record(
+                context,
+                result,
+                'rejected',
+                reason_code,
+                None,
+                outcome='invalid',
+                detail={'reason': f'backend failure: {reason_code}'},
+            )
             self._metrics.note_rejection(reason_code)
             self.get_logger().error(f'model plan rejected: {reason_code}')
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
         output_error = self._admission.output_allowed(context, time.monotonic_ns())
         if output_error:
-            self._record(context, result, 'rejected', output_error, None)
+            self._record(
+                context,
+                result,
+                'rejected',
+                output_error,
+                None,
+                outcome='invalid',
+                detail={'reason': output_error},
+            )
             self._metrics.note_rejection(output_error)
             self.get_logger().error(f'model plan rejected: {output_error}')
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
+
         try:
-            plan = parse_model_plan(
+            outcome = parse_model_response(
                 result.content, self._workflows, self._targets, self._max_duration_ms
             )
         except ModelPlanError as error:
@@ -234,11 +404,117 @@ class AiModelAdapterNode(Node):
                 'rejected',
                 ModelRuntimeErrorCode.INVALID_PLAN,
                 None,
+                outcome='invalid',
+                detail={'reason': str(error)},
             )
             self._metrics.note_rejection(ModelRuntimeErrorCode.INVALID_PLAN)
+            self.get_logger().error(f'model response rejected: {error}')
+            return _AttemptOutcome(EXIT_REJECTED)
+
+        if outcome.kind == OUTCOME_REFUSE:
+            self._record(
+                context,
+                result,
+                'refused',
+                '',
+                None,
+                outcome=OUTCOME_REFUSE,
+                detail={'reason': outcome.reason},
+            )
+            self._metrics.note_refusal(outcome.reason)
+            self.get_logger().info(f'model refused the instruction: {outcome.reason}')
+            return _AttemptOutcome(EXIT_REFUSED)
+        if outcome.kind == OUTCOME_CLARIFICATION:
+            detail = {'question': outcome.question, 'options': list(outcome.options)}
+            self._record(
+                context,
+                result,
+                'clarification',
+                '',
+                None,
+                outcome=OUTCOME_CLARIFICATION,
+                detail=detail,
+            )
+            self._metrics.note_clarification()
+            self.get_logger().info(
+                'model requested clarification: '
+                f'question={outcome.question} options={detail["options"]}'
+            )
+            return _AttemptOutcome(EXIT_CLARIFICATION)
+
+        try:
+            validated = self._validator.validate(
+                outcome.steps,
+                now_ns=time.monotonic_ns(),
+                belief=self._device_belief,
+                device_state_ttl_ms=self._device_state_ttl_ms,
+                require_device_state=self._require_device_state,
+            )
+        except PlanValidationError as error:
+            self._record_sequence(
+                context,
+                result,
+                'rejected',
+                ModelRuntimeErrorCode.PLAN_REJECTED,
+                None,
+                outcome=OUTCOME_PLAN,
+                detail={'reason': str(error), **error.public_dict()},
+                steps=outcome.steps,
+            )
+            self._metrics.note_rejection(ModelRuntimeErrorCode.PLAN_REJECTED)
             self.get_logger().error(f'model plan rejected: {error}')
-            return 2
-        self._record(context, result, 'accepted', '', plan)
+            retry_prompt = ''
+            if replan_attempt < self._max_replans:
+                retry_prompt = self._replan_prompt(
+                    f'plan validation failed: {error}'
+                )
+            return _AttemptOutcome(EXIT_REJECTED, retry_prompt=retry_prompt)
+
+        if self._dry_run:
+            report = dry_run_report(validated)
+            self._record_sequence(
+                context,
+                result,
+                'accepted',
+                '',
+                outcome.plan,
+                outcome=OUTCOME_PLAN,
+                detail=report,
+                steps=outcome.steps,
+            )
+            self._metrics.note_acceptance()
+            print(json.dumps(report, sort_keys=True, separators=(',', ':')))
+            return _AttemptOutcome(EXIT_OK)
+
+        if len(outcome.steps) != 1:
+            message = (
+                'validated multi-step plan cannot be dispatched: ExecuteWorkflow '
+                'accepts one workflow per goal (#103)'
+            )
+            self._record_sequence(
+                context,
+                result,
+                'rejected',
+                ModelRuntimeErrorCode.PLAN_REJECTED,
+                None,
+                outcome=OUTCOME_PLAN,
+                detail={'reason': message},
+                steps=outcome.steps,
+            )
+            self._metrics.note_rejection(ModelRuntimeErrorCode.PLAN_REJECTED)
+            self.get_logger().error(message)
+            return _AttemptOutcome(EXIT_REJECTED)
+
+        plan = outcome.plan
+        self._record(
+            context,
+            result,
+            'accepted',
+            '',
+            plan,
+            outcome=OUTCOME_PLAN,
+            detail={'expected_transitions': list(validated.transitions)},
+        )
         self._metrics.note_acceptance()
 
         self.get_logger().info(
@@ -251,34 +527,36 @@ class AiModelAdapterNode(Node):
         server_wait_sec = self._remaining_sec(context, self._server_wait_sec)
         if server_wait_sec <= 0.0:
             self._record(
-                context, result, 'rejected', ModelRuntimeErrorCode.STALE_OUTPUT, plan
+                context, result, 'rejected', ModelRuntimeErrorCode.STALE_OUTPUT, plan,
+                outcome=OUTCOME_PLAN, detail={'reason': 'plan expired before dispatch'},
             )
             self._metrics.note_rejection(ModelRuntimeErrorCode.STALE_OUTPUT)
             self.get_logger().error(
                 'model plan expired before the ExecuteWorkflow server was available'
             )
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
         if not self._client.wait_for_server(timeout_sec=server_wait_sec):
             self.get_logger().error(
                 'ExecuteWorkflow server not available within the remaining budget '
                 f'({server_wait_sec:.3f} s)'
             )
             self._metrics.note_task(False)
-            return 1
+            return _AttemptOutcome(1)
         # The server can appear after the deadline; the plan is stale by then.
         if context.expired(time.monotonic_ns()):
             self._record(
-                context, result, 'rejected', ModelRuntimeErrorCode.STALE_OUTPUT, plan
+                context, result, 'rejected', ModelRuntimeErrorCode.STALE_OUTPUT, plan,
+                outcome=OUTCOME_PLAN, detail={'reason': 'plan expired while waiting'},
             )
             self._metrics.note_rejection(ModelRuntimeErrorCode.STALE_OUTPUT)
             self.get_logger().error(
                 'model plan expired while waiting for the ExecuteWorkflow server'
             )
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
 
         goal = ExecuteWorkflow.Goal()
-        goal.request_id = self._request_id
-        goal.task_id = self._task_id
+        goal.request_id = request_id
+        goal.task_id = task_id
         goal.workflow_id = plan.workflow_id
         goal.target_id = plan.target_id
         goal.allowed_duration.sec = plan.duration_ms // 1000
@@ -319,7 +597,7 @@ class AiModelAdapterNode(Node):
                     'unattended'
                 )
                 self._metrics.note_task(False)
-                return EXIT_ACCEPTANCE_UNCONFIRMED
+                return _AttemptOutcome(EXIT_ACCEPTANCE_UNCONFIRMED)
             self._awaiting_acceptance = False
             self._late_acceptance_handled = True
             handle = send_future.result()
@@ -338,23 +616,23 @@ class AiModelAdapterNode(Node):
                         'the goal outcome is unconfirmed'
                     )
                     self._metrics.note_task(False)
-                    return EXIT_ACCEPTANCE_UNCONFIRMED
+                    return _AttemptOutcome(EXIT_ACCEPTANCE_UNCONFIRMED)
                 self._metrics.note_task(False)
-                return EXIT_ACCEPTANCE_CANCELED
+                return _AttemptOutcome(EXIT_ACCEPTANCE_CANCELED)
             self._metrics.note_task(False)
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
         try:
             goal_handle = send_future.result()
         except Exception as error:
             self.get_logger().error(f'ExecuteWorkflow goal request failed: {error}')
             self._awaiting_acceptance = False
             self._metrics.note_task(False)
-            return 4
+            return _AttemptOutcome(EXIT_FAILED)
         self._awaiting_acceptance = False
         if goal_handle is None or not goal_handle.accepted:
             self.get_logger().error('ExecuteWorkflow goal rejected')
             self._metrics.note_task(False)
-            return 2
+            return _AttemptOutcome(EXIT_REJECTED)
 
         result_future = goal_handle.get_result_async()
         rclpy.spin_until_future_complete(
@@ -366,28 +644,74 @@ class AiModelAdapterNode(Node):
             )
             cancel_future = goal_handle.cancel_goal_async()
             rclpy.spin_until_future_complete(self, cancel_future, timeout_sec=2.0)
+            self._record_outcome(
+                context, result, plan, completed=False,
+                detail={'reason': 'result_timeout'},
+            )
             self._metrics.note_task(False)
-            return 4
+            return _AttemptOutcome(EXIT_FAILED)
         try:
-            result = result_future.result()
+            action_result = result_future.result()
         except Exception as error:
             self.get_logger().error(f'ExecuteWorkflow result failed: {error}')
+            self._record_outcome(
+                context, result, plan, completed=False,
+                detail={'reason': 'result_failed'},
+            )
             self._metrics.note_task(False)
-            return 4
-        if result is None:
+            return _AttemptOutcome(EXIT_FAILED)
+        if action_result is None:
             self.get_logger().error('ExecuteWorkflow returned no result')
+            self._record_outcome(
+                context, result, plan, completed=False,
+                detail={'reason': 'no_result'},
+            )
             self._metrics.note_task(False)
-            return 4
+            return _AttemptOutcome(EXIT_FAILED)
         self.get_logger().info(
-            f'ExecuteWorkflow outcome={result.result.outcome} '
-            f'error_code={result.result.error_code} message={result.result.message}'
+            f'ExecuteWorkflow outcome={action_result.result.outcome} '
+            f'error_code={action_result.result.error_code} '
+            f'message={action_result.result.message}'
         )
         completed = (
-            result.status == GoalStatus.STATUS_SUCCEEDED
-            and result.result.outcome == ExecuteWorkflow.Result.COMPLETED
+            action_result.status == GoalStatus.STATUS_SUCCEEDED
+            and action_result.result.outcome == ExecuteWorkflow.Result.COMPLETED
+        )
+        previous_result = {
+            'outcome': int(action_result.result.outcome),
+            'error_code': int(action_result.result.error_code),
+            'message': str(action_result.result.message),
+        }
+        self._record_outcome(
+            context, result, plan, completed=completed, detail=previous_result
         )
         self._metrics.note_task(completed)
-        return 0 if completed else 4
+        if completed:
+            return _AttemptOutcome(EXIT_OK)
+        retry_prompt = ''
+        if replan_attempt < self._max_replans:
+            retry_prompt = self._replan_prompt(
+                'ExecuteWorkflow did not complete: '
+                f'outcome={previous_result["outcome"]} '
+                f'error_code={previous_result["error_code"]} '
+                f'message={previous_result["message"]}',
+                previous_result=previous_result,
+            )
+        return _AttemptOutcome(EXIT_FAILED, retry_prompt=retry_prompt)
+
+    def _replan_prompt(
+        self, failure: str, previous_result: dict[str, object] | None = None
+    ) -> str:
+        return build_replan_request(
+            self._request,
+            failure=failure,
+            previous_result=previous_result,
+            device_state=belief_report(
+                self._device_belief,
+                now_ns=time.monotonic_ns(),
+                device_state_ttl_ms=self._device_state_ttl_ms,
+            ),
+        )
 
     @staticmethod
     def _remaining_sec(context, limit_sec: float) -> float:
@@ -448,9 +772,21 @@ class AiModelAdapterNode(Node):
             max_duration_ms=self._max_duration_ms,
             timeout_sec=self._timeout_sec,
             api_style=self._api_style,
+            max_steps=self._max_plan_steps,
         )
 
-    def _record(self, context, result, status, reason_code, plan) -> None:
+    def _record(
+        self,
+        context,
+        result,
+        status,
+        reason_code,
+        plan,
+        *,
+        outcome: str = '',
+        detail: dict[str, object] | None = None,
+        steps=None,
+    ) -> None:
         if self._record_path:
             ModelRecorder(self._record_path).record(
                 context,
@@ -458,7 +794,54 @@ class AiModelAdapterNode(Node):
                 status=status,
                 reason_code=reason_code,
                 plan=plan,
+                outcome=outcome,
+                detail=detail,
+                steps=steps,
             )
+
+    def _record_sequence(
+        self,
+        context,
+        result,
+        status,
+        reason_code,
+        plan,
+        *,
+        outcome: str = '',
+        detail: dict[str, object] | None = None,
+        steps=(),
+    ) -> None:
+        step_list = list(steps)
+        self._record(
+            context,
+            result,
+            status,
+            reason_code,
+            plan,
+            outcome=outcome,
+            detail=detail,
+            steps=step_list if len(step_list) > 1 else None,
+        )
+
+    def _record_outcome(
+        self,
+        context,
+        result,
+        plan,
+        *,
+        completed: bool,
+        detail: dict[str, object],
+    ) -> None:
+        """Record the execution result next to the model call that produced it."""
+        self._record(
+            context,
+            result,
+            'result',
+            '',
+            plan,
+            outcome='completed' if completed else 'failed',
+            detail={'completed': completed, **detail},
+        )
 
     def flush_metrics(self) -> None:
         if self._metrics_path:

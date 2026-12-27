@@ -3,7 +3,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ai_task_adapter.model_contract import parse_model_plan
+from ai_task_adapter.model_contract import (
+    ModelWorkflowPlan,
+    parse_model_plan,
+    parse_model_response,
+)
 from ai_task_adapter.model_runtime import (
     BackendResult,
     FaultInjectingBackend,
@@ -58,6 +62,124 @@ class ModelRuntimeTest(unittest.TestCase):
             replay = ReplayBackend(path).invoke(request_context, REQUEST)
         self.assertTrue(replay.succeeded)
         self.assertTrue(replay.replayed)
+        self.assertEqual(json.loads(replay.content), json.loads(RESPONSE))
+
+    def test_refusals_and_clarifications_are_recorded_with_reason_and_replay(self):
+        request_context = context()
+        cases = [
+            (
+                'refused',
+                '{"outcome":"refuse","reason":"dock_a is blocked"}',
+                {'reason': 'dock_a is blocked'},
+                'refuse',
+            ),
+            (
+                'clarification',
+                '{"outcome":"needs_clarification","question":"Which door?",'
+                '"options":["dock_a","home"]}',
+                {'question': 'Which door?', 'options': ['dock_a', 'home']},
+                'needs_clarification',
+            ),
+        ]
+        for status, response, detail, outcome_kind in cases:
+            with self.subTest(status=status):
+                parsed = parse_model_response(
+                    response, ['single_task'], ['dock_a', 'home'], 5000)
+                result = MockBackend(response).invoke(request_context, REQUEST)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'records.jsonl'
+                    row = ModelRecorder(path).record(
+                        request_context,
+                        result,
+                        status=status,
+                        reason_code='',
+                        plan=None,
+                        outcome=parsed.kind,
+                        detail=detail,
+                    )
+                    raw = path.read_text(encoding='utf-8')
+                    replayed = ReplayBackend(path).invoke(request_context, REQUEST)
+                self.assertEqual(row['outcome'], outcome_kind)
+                self.assertNotIn(REQUEST, raw)
+                self.assertTrue(replayed.succeeded)
+                self.assertTrue(replayed.replayed)
+                outcome = parse_model_response(
+                    replayed.content, ['single_task'], ['dock_a', 'home'], 5000)
+                self.assertEqual(outcome.kind, outcome_kind)
+                if status == 'refused':
+                    self.assertEqual(outcome.reason, 'dock_a is blocked')
+                else:
+                    self.assertEqual(outcome.options, ('dock_a', 'home'))
+
+    def test_sequence_plan_is_recorded_and_replayed(self):
+        request_context = context()
+        steps = (
+            ModelWorkflowPlan('single_task', 'dock_a', 500),
+            ModelWorkflowPlan('ready_then_task', 'home', 700),
+        )
+        result = MockBackend(RESPONSE).invoke(request_context, REQUEST)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records.jsonl'
+            ModelRecorder(path).record(
+                request_context,
+                result,
+                status='accepted',
+                reason_code='',
+                plan=None,
+                outcome='plan',
+                steps=steps,
+            )
+            replayed = ReplayBackend(path).invoke(request_context, REQUEST)
+        self.assertTrue(replayed.succeeded)
+        parsed = parse_model_response(
+            replayed.content, ['single_task', 'ready_then_task'], ['dock_a', 'home'], 5000)
+        self.assertEqual([step.target_id for step in parsed.steps], ['dock_a', 'home'])
+
+    def test_session_id_is_recorded_but_raw_request_is_not(self):
+        request_context = make_request_context(
+            request_id='request-1',
+            request=REQUEST,
+            observation_timestamp_ns=1_000_000_000,
+            observation_ttl_ms=500,
+            inference_deadline_ms=250,
+            now_ns=1_010_000_000,
+            session_id='session-42',
+        )
+        result = MockBackend(RESPONSE).invoke(request_context, REQUEST)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records.jsonl'
+            row = ModelRecorder(path).record(
+                request_context,
+                result,
+                status='accepted',
+                reason_code='',
+                plan=parse_model_plan(RESPONSE, ['single_task'], ['dock_a'], 5000),
+            )
+            raw = path.read_text(encoding='utf-8')
+        self.assertEqual(row['request']['session_id'], 'session-42')
+        self.assertEqual(row['request']['request_id'], 'request-1')
+        self.assertNotIn(REQUEST, raw)
+
+    def test_result_row_does_not_confuse_replay(self):
+        request_context = context()
+        result = MockBackend(RESPONSE).invoke(request_context, REQUEST)
+        plan = parse_model_plan(RESPONSE, ['single_task'], ['dock_a'], 5000)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'records.jsonl'
+            recorder = ModelRecorder(path)
+            recorder.record(
+                request_context, result, status='accepted', reason_code='', plan=plan)
+            recorder.record(
+                request_context,
+                result,
+                status='result',
+                reason_code='',
+                plan=plan,
+                outcome='completed',
+                detail={'completed': True, 'outcome': 0, 'error_code': 0},
+            )
+            replay = ReplayBackend(path).invoke(request_context, REQUEST)
+        self.assertTrue(replay.succeeded)
         self.assertEqual(json.loads(replay.content), json.loads(RESPONSE))
 
     def test_duplicate_recording_match_fails_closed(self):
@@ -158,6 +280,29 @@ class ModelRuntimeTest(unittest.TestCase):
         self.assertEqual(report['task_success_rate'], 1.0)
         self.assertEqual(report['model_latency_ms']['p50'], 2.0)
         self.assertEqual(report['reason_counts'], {'timeout': 1})
+
+    def test_refusal_and_clarification_are_not_counted_as_plan_failures(self):
+        metrics = ModelRuntimeMetrics()
+        metrics.begin_request()
+        metrics.note_backend(BackendResult('mock', 'refuse', 1_000_000))
+        metrics.note_refusal('outside the allowlist')
+        metrics.begin_request()
+        metrics.note_backend(BackendResult('mock', 'clarify', 1_000_000))
+        metrics.note_clarification()
+        metrics.begin_request()
+        metrics.note_rejection('invalid_plan')
+        report = metrics.snapshot()
+        self.assertEqual(report['request_count'], 3)
+        self.assertEqual(report['refused_count'], 1)
+        self.assertEqual(report['clarification_count'], 1)
+        self.assertEqual(report['rejected_count'], 1)
+        self.assertEqual(report['rejection_rate'], 1 / 3)
+        self.assertEqual(report['refusal_rate'], 1 / 3)
+        self.assertEqual(report['clarification_rate'], 1 / 3)
+        self.assertEqual(
+            report['refusal_reason_counts'], {'outside the allowlist': 1})
+        self.assertEqual(report['reason_counts'], {'invalid_plan': 1})
+        self.assertEqual(report['schema_version'], 'model-runtime-metrics/v2')
 
     def test_failure_window_survives_a_new_instance_when_a_path_is_given(self):
         # The adapter builds one node per invocation, so in-process history can

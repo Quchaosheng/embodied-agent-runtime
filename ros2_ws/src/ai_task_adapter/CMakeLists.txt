@@ -35,12 +35,23 @@ install(TARGETS natural_language_planner ai_task_adapter_node
   RUNTIME DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
-install(PROGRAMS scripts/ai_model_adapter_node.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS
+  scripts/ai_model_adapter_node.py
+  scripts/ai_instruction_service_node.py
+  scripts/submit_instruction_client.py
+  scripts/evaluate_ai_gold_set.py
+  DESTINATION lib/${PROJECT_NAME})
 install(FILES
   ai_task_adapter/__init__.py
+  ai_task_adapter/capabilities.py
+  ai_task_adapter/exit_codes.py
+  ai_task_adapter/instruction_service.py
   ai_task_adapter/model_contract.py
+  ai_task_adapter/model_eval.py
   ai_task_adapter/model_runtime.py
+  ai_task_adapter/plan_validation.py
   DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY eval DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
@@ -69,6 +80,31 @@ if(BUILD_TESTING)
     NAME test_model_dispatch_budget
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_model_dispatch_budget.py)
   set_tests_properties(test_model_dispatch_budget PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+
+  add_test(
+    NAME test_plan_validation
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_plan_validation.py)
+  set_tests_properties(test_plan_validation PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+
+  add_test(
+    NAME test_instruction_service
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_instruction_service.py)
+  set_tests_properties(test_instruction_service PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+
+  add_test(
+    NAME test_instruction_service_node
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_instruction_service_node.py)
+  set_tests_properties(test_instruction_service_node PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 120)
+
+  add_test(
+    NAME test_model_eval
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_model_eval.py)
+  set_tests_properties(test_model_eval PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 

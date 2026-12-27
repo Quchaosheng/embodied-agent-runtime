@@ -17,6 +17,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TaskEvent.msg"
   "srv/ListCapabilities.srv"
   "srv/ResetFault.srv"
+  "srv/ResetInstructionSession.srv"
+  "srv/SubmitInstruction.srv"
   DEPENDENCIES builtin_interfaces
 )
 
