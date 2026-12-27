@@ -456,13 +456,31 @@ TEST_F(ExecutorSafetyTest, EmitsOrderedStageEvidenceForOneTrace)
   ASSERT_NE(result.result, nullptr);
   EXPECT_EQ(result.result->outcome, ExecuteTask::Result::COMPLETED);
 
-  std::ifstream input(path);
-  ASSERT_TRUE(input.is_open()) << "stage event log was not created";
+  // Stage events are written by a background writer thread now, so wait for
+  // the last expected mark instead of reading the file the instant the result
+  // arrives.
   std::vector<std::string> lines;
-  for (std::string line; std::getline(input, line); ) {
-    if (!line.empty()) {
-      lines.push_back(line);
+  const auto stage_deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < stage_deadline) {
+    lines.clear();
+    {
+      std::ifstream input(path);
+      for (std::string line; std::getline(input, line); ) {
+        if (!line.empty()) {
+          lines.push_back(line);
+        }
+      }
     }
+    bool has_can_receive = false;
+    for (const auto & line : lines) {
+      if (line.find("\"stage\":\"can_receive\"") != std::string::npos) {
+        has_can_receive = true;
+      }
+    }
+    if (has_can_receive) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
   }
   std::remove(path.c_str());
   ASSERT_FALSE(lines.empty());

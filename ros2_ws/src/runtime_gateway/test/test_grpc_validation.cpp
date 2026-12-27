@@ -1,6 +1,7 @@
 #include "runtime_gateway/durable_idempotency.hpp"
 #include "runtime_gateway/gateway_service.hpp"
 
+#include "runtime_capabilities/manifest.hpp"
 #include "runtime_history/store.hpp"
 
 #include <filesystem>
@@ -341,6 +342,100 @@ TEST_F(GrpcValidationTest, MapsNonemptySqliteStatistics)
   EXPECT_EQ(reply.failure_count(), 3U);
   EXPECT_EQ(reply.failure_p50_ms(), 30U);
   EXPECT_EQ(reply.failure_max_ms(), 40U);
+}
+
+// Without a manifest the gateway reports the built-in allowlist it actually
+// enforces and marks it unavailable, rather than returning an empty set.
+TEST_F(GrpcValidationTest, ListsBuiltInAllowlistWhenNoManifestIsConfigured)
+{
+  runtime_gateway::ListCapabilitiesRequest request;
+  runtime_gateway::CapabilitiesReply reply;
+  grpc::ClientContext context;
+  ASSERT_TRUE(stub_->ListCapabilities(&context, request, &reply).ok());
+  EXPECT_FALSE(reply.available());
+  EXPECT_EQ(reply.source_path(), "");
+  ASSERT_EQ(reply.workflows_size(), 2);
+  EXPECT_EQ(reply.workflows(0).id(), "single_task");
+  EXPECT_EQ(reply.workflows(1).id(), "ready_then_task");
+  EXPECT_EQ(reply.targets_size(), 0);
+}
+
+// The one manifest (#92) is readable through the gRPC API: a planner can build
+// its prompt/schema from what the runtime enforces instead of a hand-written
+// copy.
+TEST_F(GrpcValidationTest, ListsTheShippedManifestCapabilities)
+{
+  auto manifest_node = std::make_shared<rclcpp::Node>(
+    "grpc_capabilities_test",
+    rclcpp::NodeOptions().parameter_overrides({
+      rclcpp::Parameter("capabilities_file", CAPABILITIES_CONFIG)}));
+  auto manifest_service = std::make_unique<runtime_gateway::GatewayService>(
+    *manifest_node, *store_);
+  grpc::ServerBuilder builder;
+  builder.RegisterService(manifest_service.get());
+  int port{};
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto stub = runtime_gateway::RobotRuntime::NewStub(
+    grpc::CreateChannel(
+      "127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+
+  runtime_gateway::ListCapabilitiesRequest request;
+  runtime_gateway::CapabilitiesReply reply;
+  grpc::ClientContext context;
+  ASSERT_TRUE(stub->ListCapabilities(&context, request, &reply).ok());
+  EXPECT_TRUE(reply.available());
+  EXPECT_EQ(reply.source_path(), CAPABILITIES_CONFIG);
+  EXPECT_EQ(reply.message(), "capability manifest");
+
+  // The shipped manifest, as the loader sees it: this comparison is what fails
+  // if the file and what the RPC reports drift apart.
+  const auto manifest = runtime_capabilities::Manifest::load(CAPABILITIES_CONFIG);
+  ASSERT_EQ(reply.workflows_size(), static_cast<int>(manifest.workflows().size()));
+  for (int index = 0; index < reply.workflows_size(); ++index) {
+    const auto & expected = manifest.workflows()[static_cast<std::size_t>(index)];
+    EXPECT_EQ(reply.workflows(index).id(), expected.id);
+    EXPECT_EQ(reply.workflows(index).requires_ready(), expected.requires_ready);
+    ASSERT_EQ(reply.workflows(index).steps_size(), static_cast<int>(expected.steps.size()));
+    for (int step = 0; step < reply.workflows(index).steps_size(); ++step) {
+      EXPECT_EQ(reply.workflows(index).steps(step), expected.steps[static_cast<std::size_t>(step)]);
+    }
+  }
+  ASSERT_EQ(reply.targets_size(), static_cast<int>(manifest.target_ids().size()));
+  for (int index = 0; index < reply.targets_size(); ++index) {
+    const auto id = manifest.target_ids()[static_cast<std::size_t>(index)];
+    EXPECT_EQ(reply.targets(index).id(), id);
+    EXPECT_EQ(reply.targets(index).argument(), *manifest.target_argument(id));
+  }
+  ASSERT_EQ(reply.commands_size(), static_cast<int>(manifest.commands().size()));
+  for (int index = 0; index < reply.commands_size(); ++index) {
+    const auto & expected = manifest.commands()[static_cast<std::size_t>(index)];
+    EXPECT_EQ(reply.commands(index).opcode(), expected.opcode);
+    EXPECT_EQ(reply.commands(index).name(), expected.name);
+    EXPECT_EQ(
+      reply.commands(index).max_duration_ms(),
+      static_cast<std::uint64_t>(expected.max_duration_ms));
+    ASSERT_EQ(
+      reply.commands(index).arguments_size(), static_cast<int>(expected.arguments.size()));
+    for (int argument = 0; argument < reply.commands(index).arguments_size(); ++argument) {
+      EXPECT_EQ(
+        reply.commands(index).arguments(argument),
+        expected.arguments[static_cast<std::size_t>(argument)]);
+    }
+  }
+  EXPECT_EQ(
+    reply.limits().max_duration_ms(),
+    static_cast<std::uint64_t>(manifest.limits().max_duration_ms));
+  EXPECT_EQ(
+    reply.limits().max_steps(),
+    static_cast<std::uint64_t>(manifest.limits().max_steps));
+
+  manifest_service->stop_accepting();
+  manifest_service->cancel_active();
+  server->Shutdown();
+  server->Wait();
+  manifest_service->clear();
 }
 
 TEST_F(GrpcValidationTest, InstalledStyleClientSuccessIsOneJsonLine)

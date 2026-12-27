@@ -7,6 +7,9 @@ service RobotRuntime {
   rpc CancelWorkflow(CancelWorkflowRequest) returns (CancelWorkflowReply);
   rpc GetTask(GetTaskRequest) returns (TaskRecord);
   rpc GetStats(GetStatsRequest) returns (RuntimeStats);
+  // The one capability manifest the runtime is enforcing (#92). Read-only and
+  // side-effect free, so a planner can build its prompt and schema from it.
+  rpc ListCapabilities(ListCapabilitiesRequest) returns (CapabilitiesReply);
   // Explicit operator decision for a request whose dispatch outcome is
   // unknown. Never redispatches a device command.
   rpc ResolveUncertain(ResolveUncertainRequest) returns (ResolveUncertainReply);
@@ -82,6 +85,41 @@ message ResolveUncertainReply {
 }
 
 message GetStatsRequest {}
+
+message ListCapabilitiesRequest {}
+
+message CapabilityWorkflow {
+  string id = 1;
+  bool requires_ready = 2;
+  repeated string steps = 3;
+}
+
+message CapabilityTarget {
+  string id = 1;
+  int32 argument = 2;
+}
+
+message CapabilityCommand {
+  uint32 opcode = 1;
+  string name = 2;
+  repeated int32 arguments = 3;
+  uint64 max_duration_ms = 4;
+}
+
+message CapabilityLimits {
+  uint64 max_duration_ms = 1;
+  uint64 max_steps = 2;
+}
+
+message CapabilitiesReply {
+  bool available = 1;
+  string source_path = 2;
+  repeated CapabilityWorkflow workflows = 3;
+  repeated CapabilityTarget targets = 4;
+  repeated CapabilityCommand commands = 5;
+  CapabilityLimits limits = 6;
+  string message = 7;
+}
 
 message RuntimeStats {
   bool has_data = 1;

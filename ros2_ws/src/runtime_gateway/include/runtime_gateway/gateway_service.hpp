@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime_gateway/request_registry.hpp"
+#include "runtime_history/stage_event_log.hpp"
 
 #include "robot_runtime.grpc.pb.h"
 
@@ -38,6 +39,9 @@ public:
     grpc::ServerContext *, const GetTaskRequest *, TaskRecord *) override;
   grpc::Status GetStats(
     grpc::ServerContext *, const GetStatsRequest *, RuntimeStats *) override;
+  grpc::Status ListCapabilities(
+    grpc::ServerContext *, const ListCapabilitiesRequest *,
+    CapabilitiesReply *) override;
   grpc::Status ResolveUncertain(
     grpc::ServerContext *, const ResolveUncertainRequest *,
     ResolveUncertainReply *) override;
@@ -50,6 +54,9 @@ public:
   void clear();
   std::size_t active_request_count() const;
   std::size_t cancel_dispatch_count() const;
+  // Drops and write failures of the stage event sink, so the gateway's
+  // diagnostics can report evidence that was lost instead of hiding it.
+  runtime_history::StageEventLog::Stats stage_event_stats() const;
 
 private:
   struct State;
