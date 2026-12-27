@@ -6,6 +6,7 @@
 #include "runtime_history/stage_event_log.hpp"
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "diagnostic_msgs/msg/key_value.hpp"
 #include "robot_task_interfaces/action/execute_device_command.hpp"
 #include "robot_task_interfaces/action/execute_task.hpp"
 #include "robot_task_interfaces/srv/reset_fault.hpp"
@@ -74,8 +75,14 @@ public:
     const auto configured_event_history_depth = declare_parameter<std::int64_t>(
       "task_event_history_depth", 128);
     diagnostic_period_ms_ = declare_parameter<std::int64_t>("diagnostic_period_ms", 1000);
+    const auto stage_capacity = declare_parameter<std::int64_t>(
+      "stage_event_queue_capacity", runtime_history::StageEventLog::kDefaultCapacity);
+    if (stage_capacity < 1 || stage_capacity > 1000000) {
+      throw std::invalid_argument("stage_event_queue_capacity must be in [1, 1000000]");
+    }
     stage_log_ = std::make_unique<runtime_history::StageEventLog>(
-      declare_parameter<std::string>("stage_event_log_path", ""));
+      declare_parameter<std::string>("stage_event_log_path", ""),
+      static_cast<std::size_t>(stage_capacity));
     task_event_capture_ = std::make_unique<task_executor::TaskEventCapture>(
       declare_parameter<std::string>("task_event_capture_path", ""));
 
@@ -923,7 +930,33 @@ private:
     event.event_type = "action";
     event.duration_ns = duration_ns;
     event.extra_json = extra_json;
+    // emit() only formats and enqueues; the file write happens on the stage
+    // writer thread, so the executor worker never blocks on the filesystem.
     stage_log_->emit(event);
+  }
+
+  // Drops and write failures are surfaced on the executor's diagnostics status
+  // instead of being lost with the record.
+  void append_stage_stats(diagnostic_msgs::msg::DiagnosticStatus & status) const
+  {
+    if (stage_log_ == nullptr) {
+      return;
+    }
+    const auto stats = stage_log_->stats();
+    const auto add = [&status](const char * key, const std::uint64_t value) {
+        diagnostic_msgs::msg::KeyValue entry;
+        entry.key = key;
+        entry.value = std::to_string(value);
+        status.values.push_back(std::move(entry));
+      };
+    add("stage_events_enqueued", stats.enqueued);
+    add("stage_events_written", stats.written);
+    add("stage_events_dropped", stats.dropped);
+    add("stage_event_write_errors", stats.write_errors);
+    if (stats.dropped > 0 || stats.write_errors > 0) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "stage event capture is losing records";
+    }
   }
 
   void publish_feedback(
@@ -1024,7 +1057,9 @@ private:
       diagnostic_state_.set_bridge_ready(device_client_->action_server_is_ready());
       diagnostic_msgs::msg::DiagnosticArray message;
       message.header.stamp = now();
-      message.status.push_back(diagnostic_state_.snapshot());
+      auto status = diagnostic_state_.snapshot();
+      append_stage_stats(status);
+      message.status.push_back(std::move(status));
       diagnostics_publisher_->publish(message);
     } catch (const std::exception & error) {
       RCLCPP_ERROR(get_logger(), "Failed to publish diagnostics: %s", error.what());

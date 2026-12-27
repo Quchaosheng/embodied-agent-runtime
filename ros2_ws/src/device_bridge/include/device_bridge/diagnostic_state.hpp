@@ -33,6 +33,16 @@ public:
   // latch rather than another transport error: only re-opening the interface
   // clears it.
   void record_bus_off();
+  // What caused the current latch and when it was set, so a reset can report
+  // what it cleared instead of an anonymous "fault cleared". The cause and
+  // timestamp survive a clear as the history of the last latch.
+  struct LatchInfo
+  {
+    bool latched{false};
+    std::string cause;
+    std::int64_t latched_at_ns{0};
+  };
+  LatchInfo latch_info() const;
   diagnostic_msgs::msg::DiagnosticStatus snapshot(bool socket_ready) const;
   // The link counters have no home in the phase machine, so they are passed in
   // rather than duplicated in another member.
@@ -60,6 +70,10 @@ private:
   std::uint64_t stop_failure_count_{0};
   std::uint64_t bus_off_count_{0};
   bool error_latched_{false};
+  std::string latch_cause_;
+  std::int64_t latched_at_ns_{0};
+
+  void latch_locked(std::uint16_t error_code, const char * cause);
 };
 
 }

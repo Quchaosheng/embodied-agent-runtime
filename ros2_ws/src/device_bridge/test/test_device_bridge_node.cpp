@@ -4,6 +4,7 @@
 #include "device_bridge/device_bridge_node.hpp"
 
 #include "robot_task_interfaces/msg/device_state.hpp"
+#include "robot_task_interfaces/srv/reset_fault.hpp"
 
 #include <gtest/gtest.h>
 
@@ -356,4 +357,106 @@ TEST_F(DeviceBridgeNodeTest, ShutdownWithAnActiveCommandStopsTheDevice)
     saw_stop = saw_stop || command.opcode == runtime_can::kStopOpcode;
   }
   EXPECT_TRUE(saw_stop) << "shutdown with an active command must STOP the device";
+}
+
+// A reset is a resynchronisation, not a flag clear: it must stop the device,
+// wait for the device to confirm it is STOPPED, and leave the latch set when
+// that confirmation does not arrive.
+TEST_F(DeviceBridgeNodeTest, ResetRefusesUntilTheDeviceConfirmsStop)
+{
+  using ResetFault = robot_task_interfaces::srv::ResetFault;
+  auto reset_client = client_node_->create_client<ResetFault>("/device_bridge/reset_fault");
+  ASSERT_TRUE(reset_client->wait_for_service(5s));
+
+  const auto reset = [&reset_client](const bool clear) {
+      auto request = std::make_shared<ResetFault::Request>();
+      request->clear_latched_fault = clear;
+      auto future = reset_client->async_send_request(request);
+      if (future.wait_for(5s) != std::future_status::ready) {
+        ResetFault::Response timeout;
+        timeout.accepted = false;
+        timeout.message = "test client timed out";
+        return timeout;
+      }
+      return *future.get();
+    };
+  // The worker releases the command slot just after publishing its result; a
+  // reset issued in that window is correctly refused as busy, so retry until
+  // the refusal is about the device instead.
+  const auto reset_when_idle = [&reset](const bool clear) {
+      ResetFault::Response response;
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (std::chrono::steady_clock::now() < deadline) {
+        response = reset(clear);
+        if (response.message.find("busy") == std::string::npos) {
+          return response;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      return response;
+    };
+
+  // Latch a real fault: the device rejects the command.
+  answer_ack(7);
+  auto goal_handle = client_->async_send_goal(*make_goal());
+  ASSERT_TRUE(goal_handle.wait_for(5s) == std::future_status::ready);
+  const auto command_result = wait_result(client_, goal_handle.get());
+  EXPECT_EQ(command_result.code, rclcpp_action::ResultCode::ABORTED);
+  EXPECT_EQ(command_result.result->outcome, ExecuteDeviceCommand::Result::DEVICE_FAULT);
+
+  // The probe reports the latch and what caused it, without touching the bus.
+  const auto probe = reset(false);
+  EXPECT_FALSE(probe.accepted);
+  EXPECT_NE(probe.message.find("a fault is latched"), std::string::npos) << probe.message;
+  EXPECT_NE(probe.message.find("device_fault"), std::string::npos) << probe.message;
+
+  // The device goes silent: the reset sends STOP and cannot confirm the state,
+  // so it must refuse and leave the latch set.
+  transport_->set_responder([](const runtime_can::RawFrame &) {});
+  const auto refused = reset_when_idle(true);
+  EXPECT_FALSE(refused.accepted) << refused.message;
+  EXPECT_NE(refused.message.find("not confirmed"), std::string::npos) << refused.message;
+  const auto still_latched = reset(false);
+  EXPECT_FALSE(still_latched.accepted);
+  EXPECT_NE(still_latched.message.find("a fault is latched"), std::string::npos)
+    << still_latched.message;
+
+  bool saw_reset_stop = false;
+  for (const auto & command : sent_commands()) {
+    saw_reset_stop = saw_reset_stop || command.opcode == runtime_can::kStopOpcode;
+  }
+  EXPECT_TRUE(saw_reset_stop) << "a reset must put a STOP on the wire";
+
+  // The device comes back and confirms STOPPED; now the reset can clear.
+  const auto transport = transport_;
+  transport->set_responder(
+    [transport](const runtime_can::RawFrame & frame) {
+      runtime_can::DecodeError decode_error;
+      const auto command = runtime_can::decode_command(frame, decode_error);
+      if (!command) {
+        return;
+      }
+      uint8_t mode = robot_task_interfaces::msg::DeviceState::NORMAL;
+      if (command->opcode == runtime_can::kStopOpcode) {
+        mode = robot_task_interfaces::msg::DeviceState::STOPPED;
+      }
+      transport->inject(runtime_can::encode_response(
+          runtime_can::Response{command->command_id, 0, mode, {0, 0, 0},
+          command->session}));
+    });
+  const auto cleared = reset_when_idle(true);
+  EXPECT_TRUE(cleared.accepted) << cleared.message;
+  EXPECT_NE(cleared.message.find("device confirmed STOPPED"), std::string::npos)
+    << cleared.message;
+  EXPECT_NE(cleared.message.find("cause="), std::string::npos) << cleared.message;
+  const auto after = reset(false);
+  EXPECT_FALSE(after.accepted);
+  EXPECT_NE(after.message.find("no fault is latched"), std::string::npos) << after.message;
+
+  // Idempotent: a second reset on a healthy device still confirms STOP and says
+  // that nothing was latched.
+  const auto repeated = reset_when_idle(true);
+  EXPECT_TRUE(repeated.accepted) << repeated.message;
+  EXPECT_NE(repeated.message.find("no fault was latched"), std::string::npos)
+    << repeated.message;
 }

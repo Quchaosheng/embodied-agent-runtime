@@ -235,6 +235,70 @@ int get_stats(runtime_gateway::RobotRuntime::Stub & stub, const int argc)
   return 0;
 }
 
+int list_capabilities(runtime_gateway::RobotRuntime::Stub & stub, const int argc)
+{
+  if (argc != 2) {
+    throw std::invalid_argument("list-capabilities takes no options");
+  }
+  runtime_gateway::ListCapabilitiesRequest request;
+  runtime_gateway::CapabilitiesReply reply;
+  grpc::ClientContext context;
+  set_deadline(context);
+  const auto status = stub.ListCapabilities(&context, request, &reply);
+  if (!status.ok()) {
+    return rpc_error(status);
+  }
+  std::cout << "{\"available\":" << (reply.available() ? "true" : "false")
+            << ",\"source_path\":" << quote(reply.source_path())
+            << ",\"message\":" << quote(reply.message()) << ",\"workflows\":[";
+  for (int index = 0; index < reply.workflows_size(); ++index) {
+    const auto & workflow = reply.workflows(index);
+    if (index != 0) {
+      std::cout << ',';
+    }
+    std::cout << "{\"id\":" << quote(workflow.id())
+              << ",\"requires_ready\":" << (workflow.requires_ready() ? "true" : "false")
+              << ",\"steps\":[";
+    for (int step = 0; step < workflow.steps_size(); ++step) {
+      if (step != 0) {
+        std::cout << ',';
+      }
+      std::cout << quote(workflow.steps(step));
+    }
+    std::cout << "]}";
+  }
+  std::cout << "],\"targets\":[";
+  for (int index = 0; index < reply.targets_size(); ++index) {
+    const auto & target = reply.targets(index);
+    if (index != 0) {
+      std::cout << ',';
+    }
+    std::cout << "{\"id\":" << quote(target.id())
+              << ",\"argument\":" << target.argument() << '}';
+  }
+  std::cout << "],\"commands\":[";
+  for (int index = 0; index < reply.commands_size(); ++index) {
+    const auto & command = reply.commands(index);
+    if (index != 0) {
+      std::cout << ',';
+    }
+    std::cout << "{\"opcode\":" << command.opcode()
+              << ",\"name\":" << quote(command.name())
+              << ",\"max_duration_ms\":" << command.max_duration_ms()
+              << ",\"arguments\":[";
+    for (int argument = 0; argument < command.arguments_size(); ++argument) {
+      if (argument != 0) {
+        std::cout << ',';
+      }
+      std::cout << command.arguments(argument);
+    }
+    std::cout << "]}";
+  }
+  std::cout << "],\"limits\":{\"max_duration_ms\":" << reply.limits().max_duration_ms()
+            << ",\"max_steps\":" << reply.limits().max_steps() << "}}\n";
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -259,6 +323,9 @@ int main(int argc, char ** argv)
     }
     if (command == "get-stats") {
       return get_stats(*stub, argc);
+    }
+    if (command == "list-capabilities") {
+      return list_capabilities(*stub, argc);
     }
     if (command == "resolve") {
       return resolve_uncertain(*stub, options(argc, argv, 2));

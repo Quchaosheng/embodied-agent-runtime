@@ -6,6 +6,7 @@
 #include "runtime_history/stage_event_log.hpp"
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "diagnostic_msgs/msg/key_value.hpp"
 #include "robot_task_interfaces/action/execute_device_command.hpp"
 #include "robot_task_interfaces/msg/device_state.hpp"
 #include "robot_task_interfaces/srv/reset_fault.hpp"
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -68,8 +70,14 @@ public:
     completion_states_enabled_ = declare_parameter<bool>("completion_states_enabled", false);
     const auto configured_completion_timeout = declare_parameter<std::int64_t>(
       "completion_timeout_ms", 30000);
+    const auto stage_capacity = declare_parameter<std::int64_t>(
+      "stage_event_queue_capacity", runtime_history::StageEventLog::kDefaultCapacity);
+    if (stage_capacity < 1 || stage_capacity > 1000000) {
+      throw std::invalid_argument("stage_event_queue_capacity must be in [1, 1000000]");
+    }
     stage_log_ = std::make_unique<runtime_history::StageEventLog>(
-      declare_parameter<std::string>("stage_event_log_path", ""));
+      declare_parameter<std::string>("stage_event_log_path", ""),
+      static_cast<std::size_t>(stage_capacity));
     if (configured_max_timeout <= 0 || configured_stop_timeout <= 0 ||
       configured_stop_timeout > 60000)
     {
@@ -353,7 +361,33 @@ private:
     event.event_name = stage;
     event.event_type = "can_bridge";
     event.extra_json = extra_json;
+    // emit() only formats and enqueues; the file write happens on the stage
+    // writer thread, so this command path never touches the filesystem.
     stage_log_->emit(event);
+  }
+
+  // Stage evidence is best-effort, but losing it must be visible: drops and
+  // write failures are reported on the same diagnostics status as the bridge.
+  void append_stage_stats(diagnostic_msgs::msg::DiagnosticStatus & status) const
+  {
+    if (stage_log_ == nullptr) {
+      return;
+    }
+    const auto stats = stage_log_->stats();
+    const auto add = [&status](const char * key, const std::uint64_t value) {
+        diagnostic_msgs::msg::KeyValue entry;
+        entry.key = key;
+        entry.value = std::to_string(value);
+        status.values.push_back(std::move(entry));
+      };
+    add("stage_events_enqueued", stats.enqueued);
+    add("stage_events_written", stats.written);
+    add("stage_events_dropped", stats.dropped);
+    add("stage_event_write_errors", stats.write_errors);
+    if (stats.dropped > 0 || stats.write_errors > 0) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "stage event capture is losing records";
+    }
   }
 
   void execute(const std::shared_ptr<GoalHandle> & goal_handle)
@@ -742,6 +776,7 @@ private:
     const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Request> request,
     const std::shared_ptr<robot_task_interfaces::srv::ResetFault::Response> response)
   {
+    using DeviceState = robot_task_interfaces::msg::DeviceState;
     // Resetting mid-command would report ready while a STOP is still in flight
     // or a command is still on the wire. Refuse instead of racing it.
     if (shutting_down_ || active_goal_.load()) {
@@ -761,23 +796,112 @@ private:
     // clear_latched_fault=false is a probe: it reports whether an error is
     // latched without clearing it, which a supervising caller needs before it
     // decides to reset.
-    const bool was_latched = diagnostic_state_.error_latched();
+    const auto latch = diagnostic_state_.latch_info();
     if (!request->clear_latched_fault) {
       response->accepted = false;
-      response->message = was_latched ?
-        "a fault is latched; set clear_latched_fault to clear it" :
+      response->message = latch.latched ?
+        "a fault is latched (" + latch.cause + " at " +
+        format_epoch_ns(latch.latched_at_ns) +
+        "); set clear_latched_fault to reset" :
         "no fault is latched";
       RCLCPP_INFO(
-        get_logger(), "ResetFault probe: latched=%s", was_latched ? "true" : "false");
+        get_logger(), "ResetFault probe: latched=%s", latch.latched ? "true" : "false");
+      return;
+    }
+
+    // A reset is not a flag clear: it is only allowed once the device has been
+    // stopped and has said so. Claim the command slot for the whole resync so
+    // an ExecuteDeviceCommand goal cannot race the STOP on the wire.
+    bool expected = false;
+    if (!active_goal_.compare_exchange_strong(expected, true)) {
+      response->accepted = false;
+      response->message = "bridge is busy; reset when idle";
+      RCLCPP_WARN(get_logger(), "ResetFault refused: a command is still in flight");
+      return;
+    }
+    struct ActiveRelease
+    {
+      std::atomic_bool & active;
+      ~ActiveRelease() {active = false;}
+    } release{active_goal_};
+
+    const auto stop_command_id = allocate_stop_command_id();
+    const runtime_can::Command stop_command{
+      stop_command_id, runtime_can::kStopOpcode, 0, session_};
+    std::string send_error;
+    if (!link_->send(runtime_can::encode_command(stop_command), send_error)) {
+      diagnostic_state_.record_transport_error(device_bridge::kErrorTransport);
+      publish_diagnostics();
+      response->accepted = false;
+      response->message = "reset refused: device STOP send failed: " + send_error;
+      RCLCPP_WARN(get_logger(), "ResetFault refused: %s", response->message.c_str());
+      return;
+    }
+    RCLCPP_INFO(
+      get_logger(), "ResetFault: STOP sent stop_command_id=%u", stop_command_id);
+    const runtime_can::CanLink::CancelCheck canceled =
+      [this]() {return shutting_down_.load();};
+    runtime_can::Response stop_response;
+    std::string wait_error;
+    const auto wait = link_->await_response(
+      stop_command_id, stop_timeout_ms_, canceled, stop_response, wait_error);
+    if (wait != runtime_can::CanLink::Wait::kReceived) {
+      std::string reason = "device STOP ACK timeout";
+      if (wait == runtime_can::CanLink::Wait::kTimeout) {
+        diagnostic_state_.record_stop_failure(device_bridge::kErrorStopTimeout);
+      } else if (wait == runtime_can::CanLink::Wait::kBusOff) {
+        diagnostic_state_.record_bus_off();
+        reason = "CAN controller is bus-off";
+      } else if (wait == runtime_can::CanLink::Wait::kTransportError) {
+        diagnostic_state_.record_transport_error(device_bridge::kErrorTransport);
+        reason = "device STOP receive failed: " + wait_error;
+      } else if (wait == runtime_can::CanLink::Wait::kShutdown ||
+        wait == runtime_can::CanLink::Wait::kCanceled)
+      {
+        reason = "bridge is shutting down";
+      }
+      publish_diagnostics();
+      response->accepted = false;
+      response->message = "reset refused: device state not confirmed (" + reason + ")";
+      RCLCPP_WARN(get_logger(), "ResetFault refused: %s", response->message.c_str());
+      return;
+    }
+    if (stop_response.result_code != 0 ||
+      stop_response.device_mode != DeviceState::STOPPED)
+    {
+      diagnostic_state_.record_stop_failure(device_bridge::kErrorStopRejected);
+      publish_diagnostics();
+      response->accepted = false;
+      response->message = "reset refused: device did not report STOPPED (result_code=" +
+        std::to_string(stop_response.result_code) + " device_mode=" +
+        std::to_string(stop_response.device_mode) + ")";
+      RCLCPP_WARN(get_logger(), "ResetFault refused: %s", response->message.c_str());
       return;
     }
 
     const bool cleared = diagnostic_state_.clear_latched_error();
     publish_diagnostics();
     response->accepted = true;
-    response->message = cleared ? "latched fault cleared" : "no fault was latched";
+    response->message = cleared ?
+      "device confirmed STOPPED; latched fault cleared (cause=" + latch.cause +
+      " at " + format_epoch_ns(latch.latched_at_ns) + ")" :
+      "device confirmed STOPPED; no fault was latched";
     RCLCPP_INFO(
       get_logger(), "ResetFault: %s", cleared ? "cleared a latched fault" : "nothing latched");
+  }
+
+  static std::string format_epoch_ns(const std::int64_t nanoseconds)
+  {
+    const auto seconds = static_cast<std::time_t>(nanoseconds / 1000000000LL);
+    std::tm utc{};
+    if (::gmtime_r(&seconds, &utc) == nullptr) {
+      return std::to_string(nanoseconds);
+    }
+    char buffer[32] = {};
+    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) {
+      return std::to_string(nanoseconds);
+    }
+    return std::string(buffer);
   }
 
   void publish_diagnostics()
@@ -785,10 +909,11 @@ private:
     try {
       diagnostic_msgs::msg::DiagnosticArray message;
       message.header.stamp = now();
-      message.status.push_back(
-        diagnostic_state_.snapshot(
-          link_->is_open(), link_->unmatched_frames(), link_->overflow_frames(),
-          link_->reconnects()));
+      auto status = diagnostic_state_.snapshot(
+        link_->is_open(), link_->unmatched_frames(), link_->overflow_frames(),
+        link_->reconnects());
+      append_stage_stats(status);
+      message.status.push_back(std::move(status));
       diagnostics_publisher_->publish(message);
     } catch (const std::exception & error) {
       RCLCPP_ERROR(get_logger(), "Failed to publish diagnostics: %s", error.what());

@@ -156,7 +156,8 @@ struct GatewayService::State
     // One shared description of what may run. When the parameter is empty the
     // gateway keeps the previous hard-coded allowlist, so an existing
     // deployment without a manifest behaves exactly as before.
-    capabilities(read_capabilities(node)),
+    capabilities_path(read_parameter(node, "capabilities_file")),
+    capabilities(load_capabilities(capabilities_path)),
     durable(store),
     action_client(rclcpp_action::create_client<ExecuteWorkflow>(&node, "execute_workflow")),
     before_send(std::move(before_send_value)),
@@ -165,13 +166,28 @@ struct GatewayService::State
     // The service can be rebuilt against the same node (the restart test does
     // exactly that), and declare_parameter throws the second time. Read it
     // without re-declaring when the node already has it.
-    stage_log(read_parameter(node, "stage_event_log_path"))
+    stage_log(read_parameter(node, "stage_event_log_path"), read_capacity(node))
   {}
 
-  static std::optional<runtime_capabilities::Manifest> read_capabilities(
-    rclcpp::Node & node)
+  static std::size_t read_capacity(rclcpp::Node & node)
   {
-    const auto path = read_parameter(node, "capabilities_file");
+    const auto name = std::string("stage_event_queue_capacity");
+    std::int64_t value = runtime_history::StageEventLog::kDefaultCapacity;
+    if (node.has_parameter(name)) {
+      value = node.get_parameter(name).as_int();
+    } else {
+      value = node.declare_parameter<std::int64_t>(
+        name, runtime_history::StageEventLog::kDefaultCapacity);
+    }
+    if (value < 1 || value > 1000000) {
+      throw std::invalid_argument("stage_event_queue_capacity must be in [1, 1000000]");
+    }
+    return static_cast<std::size_t>(value);
+  }
+
+  static std::optional<runtime_capabilities::Manifest> load_capabilities(
+    const std::string & path)
+  {
     if (path.empty()) {
       // No manifest configured: keep the built-in list rather than refusing
       // every workflow, which is what an empty manifest would do.
@@ -367,6 +383,7 @@ struct GatewayService::State
 
   runtime_history::Store & store;
   runtime_history::Store::Reader reader;
+  std::string capabilities_path;
   std::optional<runtime_capabilities::Manifest> capabilities;
   DurableIdempotency durable;
   RequestRegistry registry;
@@ -846,6 +863,58 @@ grpc::Status GatewayService::GetStats(
   }
 }
 
+grpc::Status GatewayService::ListCapabilities(
+  grpc::ServerContext *, const ListCapabilitiesRequest *, CapabilitiesReply * reply)
+{
+  const auto & capabilities = state_->capabilities;
+  if (!capabilities.has_value()) {
+    // No manifest: report the built-in allowlist that is actually enforced and
+    // mark it unavailable, rather than answering with an empty set that would
+    // read like "nothing may run".
+    reply->set_available(false);
+    reply->set_source_path(state_->capabilities_path);
+    reply->set_message("no capability manifest loaded; built-in workflow allowlist in use");
+    for (const char * id : {"single_task", "ready_then_task"}) {
+      auto * workflow = reply->add_workflows();
+      workflow->set_id(id);
+      workflow->set_requires_ready(true);
+    }
+    return grpc::Status::OK;
+  }
+  const auto & manifest = *capabilities;
+  reply->set_available(true);
+  reply->set_source_path(state_->capabilities_path);
+  reply->set_message("capability manifest");
+  reply->mutable_limits()->set_max_duration_ms(
+    static_cast<std::uint64_t>(manifest.limits().max_duration_ms));
+  reply->mutable_limits()->set_max_steps(
+    static_cast<std::uint64_t>(manifest.limits().max_steps));
+  for (const auto & entry : manifest.workflows()) {
+    auto * workflow = reply->add_workflows();
+    workflow->set_id(entry.id);
+    workflow->set_requires_ready(entry.requires_ready);
+    for (const auto & step : entry.steps) {
+      workflow->add_steps(step);
+    }
+  }
+  for (const auto & target_id : manifest.target_ids()) {
+    auto * target = reply->add_targets();
+    target->set_id(target_id);
+    const auto argument = manifest.target_argument(target_id);
+    target->set_argument(argument ? *argument : 0);
+  }
+  for (const auto & command : manifest.commands()) {
+    auto * entry = reply->add_commands();
+    entry->set_opcode(command.opcode);
+    entry->set_name(command.name);
+    for (const auto argument : command.arguments) {
+      entry->add_arguments(argument);
+    }
+    entry->set_max_duration_ms(static_cast<std::uint64_t>(command.max_duration_ms));
+  }
+  return grpc::Status::OK;
+}
+
 void GatewayService::stop_accepting()
 {
   const std::lock_guard<std::mutex> lock(state_->mutex);
@@ -916,6 +985,11 @@ std::size_t GatewayService::cancel_dispatch_count() const
 {
   const std::lock_guard<std::mutex> lock(state_->mutex);
   return state_->cancel_dispatches;
+}
+
+runtime_history::StageEventLog::Stats GatewayService::stage_event_stats() const
+{
+  return state_->stage_log.stats();
 }
 
 }  // namespace runtime_gateway

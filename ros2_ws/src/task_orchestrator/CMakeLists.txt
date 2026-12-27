@@ -81,6 +81,17 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_orchestrator_faults
     rclcpp rclcpp_action robot_task_interfaces std_msgs)
 
+  # ListCapabilities over ROS: the shipped manifest is the fixture, so the
+  # service and the loader cannot silently disagree.
+  ament_add_gtest(test_list_capabilities test/test_list_capabilities.cpp)
+  target_include_directories(test_list_capabilities PRIVATE src)
+  target_link_libraries(test_list_capabilities task_orchestrator_node_test_lib)
+  target_compile_definitions(test_list_capabilities PRIVATE
+    CAPABILITIES_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../runtime_capabilities/config/capabilities.yaml")
+  ament_target_dependencies(test_list_capabilities rclcpp robot_task_interfaces)
+  set_tests_properties(test_list_capabilities PROPERTIES
+    ENVIRONMENT "ROS_DOMAIN_ID=184;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
+
   add_launch_test(test/test_workflow_launch.py TIMEOUT 30)
   add_launch_test(test/test_worker_exception_launch.py TIMEOUT 20)
   set_tests_properties(

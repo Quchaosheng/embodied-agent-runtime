@@ -15,6 +15,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/ExecuteWorkflow.action"
   "msg/DeviceState.msg"
   "msg/TaskEvent.msg"
+  "srv/ListCapabilities.srv"
   "srv/ResetFault.srv"
   DEPENDENCIES builtin_interfaces
 )

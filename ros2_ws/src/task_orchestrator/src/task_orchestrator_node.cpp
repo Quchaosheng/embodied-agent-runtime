@@ -7,6 +7,7 @@
 #include "behaviortree_cpp/condition_node.h"
 #include "robot_task_interfaces/action/execute_task.hpp"
 #include "robot_task_interfaces/action/execute_workflow.hpp"
+#include "robot_task_interfaces/srv/list_capabilities.hpp"
 #include "runtime_capabilities/manifest.hpp"
 #include "runtime_history/store.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
@@ -366,6 +367,7 @@ public:
     // Empty means "do not check", which keeps nodes that are started without a
     // database working as before.
     const auto capabilities_path = declare_parameter<std::string>("capabilities_file", "");
+    capabilities_path_ = capabilities_path;
     if (!capabilities_path.empty()) {
       capabilities_ = runtime_capabilities::Manifest::load(capabilities_path);
       RCLCPP_INFO(
@@ -398,6 +400,15 @@ public:
       std::chrono::milliseconds(1000), [this]() {publish_diagnostics();});
 
     task_client_ = rclcpp_action::create_client<ExecuteTask>(this, "execute_task");
+    // The manifest is loaded by every entry point; exposing it here lets a
+    // client (and the gateway's ListCapabilities RPC) read what the runtime is
+    // actually enforcing rather than restating the lists.
+    list_capabilities_service_ =
+      create_service<robot_task_interfaces::srv::ListCapabilities>(
+      "~/list_capabilities",
+      std::bind(
+        &TaskOrchestratorNode::handle_list_capabilities, this, std::placeholders::_1,
+        std::placeholders::_2));
     workflow_server_ = rclcpp_action::create_server<ExecuteWorkflow>(
       this, "execute_workflow",
       std::bind(&TaskOrchestratorNode::handle_goal, this, std::placeholders::_1,
@@ -542,6 +553,52 @@ private:
     // later.
     wake_loop();
     return rclcpp_action::CancelResponse::ACCEPT;
+  }
+
+  // Read-only view of the effective allowlist. With a manifest this is the
+  // manifest itself; without one it reports the built-in workflow list and says
+  // so, instead of returning an empty set that would look like "nothing is
+  // allowed".
+  void handle_list_capabilities(
+    const std::shared_ptr<robot_task_interfaces::srv::ListCapabilities::Request>,
+    const std::shared_ptr<robot_task_interfaces::srv::ListCapabilities::Response> response)
+  {
+    response->available = capabilities_.has_value();
+    response->source_path = capabilities_path_;
+    if (!capabilities_.has_value()) {
+      response->message =
+        "no capability manifest loaded; built-in workflow allowlist in use";
+      for (const char * id : {"single_task", "ready_then_task"}) {
+        response->workflow_ids.emplace_back(id);
+        response->workflow_requires_ready.push_back(true);
+      }
+      return;
+    }
+    const auto & manifest = *capabilities_;
+    response->message = "capability manifest";
+    response->max_duration_ms =
+      static_cast<std::uint64_t>(manifest.limits().max_duration_ms);
+    response->max_steps = static_cast<std::uint64_t>(manifest.limits().max_steps);
+    for (const auto & workflow : manifest.workflows()) {
+      response->workflow_ids.push_back(workflow.id);
+      response->workflow_requires_ready.push_back(workflow.requires_ready);
+    }
+    for (const auto & target_id : manifest.target_ids()) {
+      response->target_ids.push_back(target_id);
+      const auto argument = manifest.target_argument(target_id);
+      response->target_arguments.push_back(argument ? *argument : 0);
+    }
+    for (const auto & command : manifest.commands()) {
+      response->command_opcodes.push_back(command.opcode);
+      response->command_names.push_back(command.name);
+      response->command_argument_counts.push_back(
+        static_cast<std::uint32_t>(command.arguments.size()));
+      for (const auto argument : command.arguments) {
+        response->command_arguments.push_back(argument);
+      }
+      response->command_max_duration_ms.push_back(
+        static_cast<std::uint64_t>(command.max_duration_ms));
+    }
   }
 
   void handle_accepted(const std::shared_ptr<WorkflowGoalHandle> goal_handle)
@@ -913,7 +970,10 @@ private:
   std::chrono::milliseconds cancel_timeout_{1000};
   std::chrono::milliseconds tick_interval_{20};
   std::string workflow_xml_;
+  std::string capabilities_path_;
   std::optional<runtime_capabilities::Manifest> capabilities_;
+  rclcpp::Service<robot_task_interfaces::srv::ListCapabilities>::SharedPtr
+    list_capabilities_service_;
   std::unique_ptr<runtime_history::Store::Reader> task_reader_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr ready_subscription_;
   rclcpp_action::Client<ExecuteTask>::SharedPtr task_client_;

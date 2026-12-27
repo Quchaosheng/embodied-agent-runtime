@@ -112,7 +112,8 @@ if(BUILD_TESTING)
   ament_add_gtest(test_grpc_validation test/test_grpc_validation.cpp)
   target_link_libraries(test_grpc_validation gateway_service)
   target_compile_definitions(test_grpc_validation PRIVATE
-    RUNTIME_GATEWAY_CLIENT_PATH="$<TARGET_FILE:runtime_gateway_client>")
+    RUNTIME_GATEWAY_CLIENT_PATH="$<TARGET_FILE:runtime_gateway_client>"
+    CAPABILITIES_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../runtime_capabilities/config/capabilities.yaml")
   add_dependencies(test_grpc_validation runtime_gateway_client)
   ament_add_gtest(test_grpc_action_bridge test/test_grpc_action_bridge.cpp)
   target_link_libraries(test_grpc_action_bridge gateway_service loopback_server)

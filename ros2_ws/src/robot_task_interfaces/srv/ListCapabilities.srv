@@ -1,0 +1,19 @@
+# The capabilities the runtime is currently enforcing, read from the one
+# capability manifest (#92). `available=false` means no manifest was loaded and
+# the node is on its built-in allowlist; the lists still describe what it will
+# accept, so a client never has to guess which world it is talking to.
+---
+bool available
+string source_path
+string message
+string[] workflow_ids
+bool[] workflow_requires_ready
+string[] target_ids
+int32[] target_arguments
+uint8[] command_opcodes
+string[] command_names
+int32[] command_arguments
+uint32[] command_argument_counts
+uint64[] command_max_duration_ms
+uint64 max_duration_ms
+uint64 max_steps

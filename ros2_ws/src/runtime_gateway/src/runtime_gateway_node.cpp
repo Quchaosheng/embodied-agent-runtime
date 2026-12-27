@@ -98,6 +98,23 @@ int main(int argc, char ** argv)
         inflight.key = "in_flight";
         inflight.value = std::to_string(service.active_request_count());
         status.values.push_back(inflight);
+        // Stage evidence is best-effort, but records the gateway lost must not
+        // be invisible: drops and write failures are reported here.
+        const auto stage = service.stage_event_stats();
+        const auto add_stage = [&status](const char * key, const std::uint64_t value) {
+            diagnostic_msgs::msg::KeyValue entry;
+            entry.key = key;
+            entry.value = std::to_string(value);
+            status.values.push_back(std::move(entry));
+          };
+        add_stage("stage_events_enqueued", stage.enqueued);
+        add_stage("stage_events_written", stage.written);
+        add_stage("stage_events_dropped", stage.dropped);
+        add_stage("stage_event_write_errors", stage.write_errors);
+        if (stage.dropped > 0 || stage.write_errors > 0) {
+          status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+          status.message = "stage event capture is losing records";
+        }
         diagnostic_msgs::msg::DiagnosticArray array;
         array.header.stamp = node->now();
         array.status.push_back(std::move(status));

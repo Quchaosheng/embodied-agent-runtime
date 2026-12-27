@@ -115,7 +115,9 @@ TEST(DeviceDiagnosticStateTest, SnapshotExposesStableIdentityPhasesAndKeys)
   EXPECT_EQ(value(status, "stop_failure_count"), "0");
   EXPECT_EQ(value(status, "last_error_code"), "0");
   EXPECT_EQ(value(status, "bus_off_count"), "0");
-  EXPECT_EQ(status.values.size(), 9U);
+  EXPECT_EQ(value(status, "latch_cause"), "");
+  EXPECT_EQ(value(status, "latched_at_ns"), "0");
+  EXPECT_EQ(status.values.size(), 11U);
 }
 
 TEST(DeviceDiagnosticStateTest, LinkCountersExtendTheSnapshotWithoutReplacingIt)
@@ -164,6 +166,50 @@ TEST(DeviceDiagnosticStateTest, FaultsAreCumulativeAndTransportDoesNotChangeCoun
   EXPECT_EQ(value(status, "last_error_code"), "200");
 }
 
+TEST(DeviceDiagnosticStateTest, LatchRecordsCauseAndTimeAndSurvivesClear)
+{
+  device_bridge::DeviceDiagnosticState state;
+  EXPECT_FALSE(state.latch_info().latched);
+  state.begin_command(41);
+  state.record_device_fault(301);
+  const auto latched = state.latch_info();
+  EXPECT_TRUE(latched.latched);
+  EXPECT_EQ(latched.cause, "device_fault");
+  EXPECT_GT(latched.latched_at_ns, 0);
+  auto status = state.snapshot(true);
+  EXPECT_EQ(value(status, "latch_cause"), "device_fault");
+  EXPECT_EQ(value(status, "latched_at_ns"), std::to_string(latched.latched_at_ns));
+
+  // Clearing releases the latch; the cause and time stay as the record of what
+  // the reset cleared.
+  EXPECT_TRUE(state.clear_latched_error());
+  const auto cleared = state.latch_info();
+  EXPECT_FALSE(cleared.latched);
+  EXPECT_EQ(cleared.cause, "device_fault");
+  EXPECT_EQ(cleared.latched_at_ns, latched.latched_at_ns);
+}
+
+TEST(DeviceDiagnosticStateTest, EveryLatchingFailureNamesItsCause)
+{
+  device_bridge::DeviceDiagnosticState ack;
+  ack.record_ack_timeout(201);
+  EXPECT_EQ(ack.latch_info().cause, "ack_timeout");
+
+  device_bridge::DeviceDiagnosticState stop;
+  stop.record_stop_failure(204);
+  EXPECT_EQ(stop.latch_info().cause, "stop_failure");
+
+  device_bridge::DeviceDiagnosticState transport;
+  transport.record_transport_error(200);
+  EXPECT_EQ(transport.latch_info().cause, "transport_error");
+
+  device_bridge::DeviceDiagnosticState bus;
+  bus.record_bus_off();
+  EXPECT_EQ(bus.latch_info().cause, "bus_off");
+}
+
+// Identifiers come from the network. A quote in one must not be able to break
+// the surrounding record, or the offline adapter rejects the whole capture.
 TEST(DeviceDiagnosticStateTest, ConfirmedCancellationClearsLatchedError)
 {
   device_bridge::DeviceDiagnosticState state;
